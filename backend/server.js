@@ -8,20 +8,15 @@ const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const path = require("path");
 const http = require("http");
-const WebSocket = require("ws");
+const { Server: SocketServer } = require("socket.io");
 
 const app = express();
 
-const sosClients = new Map();
+let realtimeServer;
 
-function sendRealtimeEvent(userId, event) {
-  if (!userId) return;
-  const clients = sosClients.get(userId.toString()) || [];
-  clients.forEach(client => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(JSON.stringify(event));
-    }
-  });
+function sendRealtimeEvent(userId, eventName, payload) {
+  if (!userId || !realtimeServer) return;
+  realtimeServer.to(`user:${userId.toString()}`).emit(eventName, payload);
 }
 
 const allowedOrigins = new Set([
@@ -31,15 +26,15 @@ const allowedOrigins = new Set([
 ].filter(Boolean));
 const localDevelopmentOrigin = /^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}):5173$/;
 
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin || allowedOrigins.has(origin) || localDevelopmentOrigin.test(origin)) {
-      callback(null, true);
-      return;
-    }
-    callback(new Error("Origin is not allowed by CORS."));
+function corsOrigin(origin, callback) {
+  if (!origin || allowedOrigins.has(origin) || localDevelopmentOrigin.test(origin)) {
+    callback(null, true);
+    return;
   }
-}));
+  callback(new Error("Origin is not allowed by CORS."));
+}
+
+app.use(cors({ origin: corsOrigin }));
 app.use(express.json({ limit: "5mb" }));
 
 // DATABASE MODELS
@@ -63,6 +58,11 @@ const userSchema = new mongoose.Schema({
   passwordHash: { type: String, select: false },
   isOnline: { type: Boolean, default: false },
   lastSeenAt: { type: Date, default: null },
+  currentLatitude: { type: Number, default: null },
+  currentLongitude: { type: Number, default: null },
+  currentLocationAccuracy: { type: Number, default: null },
+  currentLocationAddress: { type: String, default: "" },
+  currentLocationUpdatedAt: { type: Date, default: null },
   pendingEmergency: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "Emergency",
@@ -76,6 +76,10 @@ const userSchema = new mongoose.Schema({
 
 const ambulanceSchema = new mongoose.Schema({
   code: { type: String, unique: true },
+  registrationNumber: String,
+  type: String,
+  model: String,
+  identificationNumber: String,
   driverName: String,
   driverId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -87,7 +91,8 @@ const ambulanceSchema = new mongoose.Schema({
     type: String,
     enum: ["Available", "Busy", "Offline"],
     default: "Available"
-  }
+  },
+  availabilityLocked: { type: Boolean, default: false }
 });
 
 const hospitalSchema = new mongoose.Schema({
@@ -109,9 +114,31 @@ const hospitalSchema = new mongoose.Schema({
   }
 });
 
+const pickupCoordinatesSchema = new mongoose.Schema({
+  latitude: {
+    type: Number,
+    required: true,
+    min: -90,
+    max: 90
+  },
+  longitude: {
+    type: Number,
+    required: true,
+    min: -180,
+    max: 180
+  },
+  accuracy: {
+    type: Number,
+    min: 0,
+    default: null
+  }
+}, { _id: false });
+
 const emergencySchema = new mongoose.Schema({
-  requestCode: String,
+  requestId: { type: String, unique: true, index: true, sparse: true },
+  requestCode: { type: String, unique: true, index: true },
   patientName: String,
+  patientPhone: String,
   patient: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "User",
@@ -121,6 +148,10 @@ const emergencySchema = new mongoose.Schema({
   emergencyType: String,
   details: String,
   location: String,
+  pickupCoordinates: {
+    type: pickupCoordinatesSchema,
+    default: null
+  },
   assignedDriver: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "User",
@@ -137,8 +168,33 @@ const emergencySchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    default: "Requested"
+    default: "PENDING"
   },
+  requestStatus: {
+    type: String,
+    enum: [
+      "PENDING",
+      "SENT_TO_DRIVER",
+      "ACCEPTED",
+      "ASSIGNED",
+      "DISMISSED",
+      "FORWARDED_TO_NEXT_DRIVER",
+      "NO_DRIVER_AVAILABLE"
+    ],
+    default: "PENDING"
+  },
+  acceptedAt: { type: Date, default: null },
+  driverResponseHistory: [{
+    driver: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User"
+    },
+    action: {
+      type: String,
+      enum: ["Accepted", "Dismissed"]
+    },
+    respondedAt: { type: Date, default: Date.now }
+  }],
   ambulance: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "Ambulance",
@@ -168,6 +224,7 @@ const Hospital = mongoose.model("Hospital", hospitalSchema);
 const Emergency = mongoose.model("Emergency", emergencySchema);
 const Appointment = mongoose.model("Appointment", appointmentSchema);
 const DRIVER_PRESENCE_TIMEOUT_MS = 120000;
+const PENDING_OFFER_TIMEOUT_MS = 120000;
 
 async function assignVehicleToDriver(driver) {
   const existingVehicle = await Ambulance.findOne({ driverId: driver._id });
@@ -233,11 +290,9 @@ async function setDriverOnlineStatus(driver, isOnline) {
     })
     : null;
 
-  if (isOnline) {
-    vehicle.status = activeAcceptedEmergency ? "Busy" : "Available";
-    await vehicle.save();
-  } else if (!activeAcceptedEmergency) {
-    vehicle.status = "Offline";
+  if (activeAcceptedEmergency) {
+    vehicle.status = "Busy";
+    vehicle.availabilityLocked = true;
     await vehicle.save();
   }
 
@@ -280,6 +335,45 @@ async function expireStaleDrivers() {
   }
 }
 
+async function expireStalePendingEmergencies() {
+  const cutoff = new Date(Date.now() - PENDING_OFFER_TIMEOUT_MS);
+  const stalePending = await Emergency.find({
+    driverResponse: "Pending",
+    status: { $in: ["Requested", "SENT_TO_DRIVER"] },
+    updatedAt: { $lt: cutoff }
+  }).select("_id assignedDriver");
+
+  for (const emergency of stalePending) {
+    const released = await Emergency.findOneAndUpdate(
+      {
+        _id: emergency._id,
+        driverResponse: "Pending",
+        status: { $in: ["Requested", "SENT_TO_DRIVER"] },
+        updatedAt: { $lt: cutoff }
+      },
+      {
+        $set: {
+          assignedDriver: null,
+          driverResponse: "Waiting",
+          status: "PENDING",
+          requestStatus: "PENDING"
+        }
+      },
+      { new: true }
+    );
+
+    if (!released) continue;
+
+    await User.updateOne(
+      {
+        _id: emergency.assignedDriver,
+        pendingEmergency: emergency._id
+      },
+      { $set: { pendingEmergency: null } }
+    );
+  }
+}
+
 async function findVehicleForDriver(driver) {
   return Ambulance.findOne({
     $or: [
@@ -290,6 +384,8 @@ async function findVehicleForDriver(driver) {
 }
 
 async function dispatchEmergencyToNextDriver(emergencyId) {
+  await expireStalePendingEmergencies();
+
   const emergency = await Emergency.findById(emergencyId);
   if (
     !emergency ||
@@ -342,7 +438,8 @@ async function dispatchEmergencyToNextDriver(emergencyId) {
         $set: {
           assignedDriver: driver._id,
           driverResponse: "Pending",
-          status: "Requested"
+          status: "SENT_TO_DRIVER",
+          requestStatus: "SENT_TO_DRIVER"
         },
         $addToSet: { offeredDrivers: driver._id }
       },
@@ -353,8 +450,12 @@ async function dispatchEmergencyToNextDriver(emergencyId) {
       const offer = await Emergency.findById(offeredEmergency._id)
         .populate("ambulance")
         .populate("patient", "name email phone mobileNumber bloodGroup address city state pinCode")
-        .populate("assignedDriver", "name email phone");
-      sendRealtimeEvent(driver._id, { type: "sos_offer", emergency: offer });
+        .populate("assignedDriver", "name email phone profilePhoto");
+      sendRealtimeEvent(driver._id, "sos:new-request", { emergency: offer });
+      sendRealtimeEvent(offer.patient, "sos:status-update", {
+        emergency: offer,
+        status: "SENT_TO_DRIVER"
+      });
       return offer;
     }
 
@@ -366,9 +467,25 @@ async function dispatchEmergencyToNextDriver(emergencyId) {
 
   await Emergency.updateOne(
     { _id: emergency._id, driverResponse: { $in: ["Waiting", "Rejected"] } },
-    { $set: { assignedDriver: null, driverResponse: "Waiting", status: "Requested" } }
+    {
+      $set: {
+        assignedDriver: null,
+        driverResponse: "Waiting",
+        status: "PENDING",
+        requestStatus: "NO_DRIVER_AVAILABLE"
+      }
+    }
   );
-  return Emergency.findById(emergency._id);
+  const unavailable = await Emergency.findById(emergency._id)
+    .populate("patient", "name email phone mobileNumber");
+  sendRealtimeEvent(unavailable.patient, "sos:no-driver-available", {
+    emergency: unavailable
+  });
+  sendRealtimeEvent(unavailable.patient, "sos:status-update", {
+    emergency: unavailable,
+    status: "NO_DRIVER_AVAILABLE"
+  });
+  return unavailable;
 }
 
 async function dispatchWaitingEmergencies() {
@@ -394,7 +511,8 @@ async function releasePendingEmergenciesForDriver(driver) {
       $set: {
         assignedDriver: null,
         driverResponse: "Waiting",
-        status: "Requested"
+        status: "PENDING",
+        requestStatus: "PENDING"
       }
     }
   );
@@ -517,6 +635,24 @@ app.patch(
       const middleName = typeof body.middleName === "string" ? body.middleName.trim() : "";
       const lastName = typeof body.lastName === "string" ? body.lastName.trim() : "";
       const fullName = [firstName, middleName, lastName].filter(Boolean).join(" ");
+      const dateOfBirth = body.dateOfBirth ? new Date(body.dateOfBirth) : null;
+      const mobileNumber = typeof body.mobileNumber === "string"
+        ? body.mobileNumber.trim()
+        : "";
+      const phoneDigits = mobileNumber.replace(/\D/g, "");
+      const pinCode = typeof body.pinCode === "string" ? body.pinCode.trim() : "";
+
+      if (body.dateOfBirth && Number.isNaN(dateOfBirth.getTime())) {
+        return res.status(400).json({ message: "Enter a valid date of birth." });
+      }
+      if (mobileNumber && (phoneDigits.length < 10 || phoneDigits.length > 15)) {
+        return res.status(400).json({
+          message: "Enter a valid mobile number (10 to 15 digits)."
+        });
+      }
+      if (pinCode && !/^\d{6}$/.test(pinCode)) {
+        return res.status(400).json({ message: "PIN code must contain 6 digits." });
+      }
 
       user.firstName = firstName;
       user.middleName = middleName;
@@ -524,15 +660,15 @@ app.patch(
       user.name = fullName || user.name;
       user.email = normalizedEmail;
       user.profilePhoto = typeof body.profilePhoto === "string" ? body.profilePhoto : "";
-      user.dateOfBirth = body.dateOfBirth ? new Date(body.dateOfBirth) : null;
+      user.dateOfBirth = dateOfBirth;
       user.gender = typeof body.gender === "string" ? body.gender : "";
-      user.mobileNumber = typeof body.mobileNumber === "string" ? body.mobileNumber.trim() : "";
+      user.mobileNumber = mobileNumber;
       user.phone = user.mobileNumber;
       user.bloodGroup = typeof body.bloodGroup === "string" ? body.bloodGroup : "";
       user.address = typeof body.address === "string" ? body.address.trim() : "";
       user.city = typeof body.city === "string" ? body.city.trim() : "";
       user.state = typeof body.state === "string" ? body.state.trim() : "";
-      user.pinCode = typeof body.pinCode === "string" ? body.pinCode.trim() : "";
+      user.pinCode = pinCode;
       await user.save();
 
       res.json({ success: true, email: user.email, name: user.name });
@@ -620,18 +756,6 @@ app.post("/api/login", async (req, res) => {
     const vehicle = user.role === "Driver"
       ? await assignVehicleToDriver(user)
       : null;
-
-    if (user.role === "Driver" && vehicle && user.isOnline) {
-      const activeAcceptedEmergency = await Emergency.exists({
-        ambulance: vehicle._id,
-        driverResponse: "Accepted",
-        status: { $nin: ["Completed", "Cancelled"] }
-      });
-      if (!activeAcceptedEmergency && vehicle.status !== "Available") {
-        vehicle.status = "Available";
-        await vehicle.save();
-      }
-    }
 
     res.json(createSession(user, vehicle));
   } catch (error) {
@@ -728,19 +852,16 @@ app.get(
         driverResponse: "Accepted",
         status: { $nin: ["Completed", "Cancelled"] }
       });
-      const normalizedStatus = activeAcceptedEmergency
-        ? "Busy"
-        : driver.isOnline
-          ? "Available"
-          : "Offline";
-      if (vehicle.status !== normalizedStatus) {
-        vehicle.status = normalizedStatus;
+      if (activeAcceptedEmergency && vehicle.status !== "Busy") {
+        vehicle.status = "Busy";
+        vehicle.availabilityLocked = true;
         await vehicle.save();
       }
     }
     res.json({
       isOnline: driver.isOnline === true,
-      vehicleCode: vehicle?.code || null
+      vehicleCode: vehicle?.code || null,
+      status: vehicle?.status || "Unassigned"
     });
   }
 );
@@ -757,6 +878,62 @@ app.post(
     ).select("_id");
 
     res.json({ isOnline: Boolean(driver) });
+  }
+);
+
+app.post(
+  "/api/driver/location",
+  auth,
+  allowRoles("Driver"),
+  async (req, res) => {
+    const {
+      latitude,
+      longitude,
+      locationAccuracy,
+      address
+    } = req.body;
+
+    if (
+      typeof latitude !== "number" ||
+      !Number.isFinite(latitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      typeof longitude !== "number" ||
+      !Number.isFinite(longitude) ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      return res.status(400).json({
+        message: "Valid latitude and longitude are required."
+      });
+    }
+
+    const accuracy = typeof locationAccuracy === "number" &&
+      Number.isFinite(locationAccuracy) &&
+      locationAccuracy >= 0
+      ? locationAccuracy
+      : null;
+
+    const driver = await User.findOneAndUpdate(
+      { _id: req.user.id, role: "Driver" },
+      {
+        $set: {
+          currentLatitude: latitude,
+          currentLongitude: longitude,
+          currentLocationAccuracy: accuracy,
+          currentLocationAddress:
+            typeof address === "string" ? address.trim().slice(0, 500) : "",
+          currentLocationUpdatedAt: new Date()
+        }
+      },
+      { new: true }
+    ).select("currentLatitude currentLongitude currentLocationAccuracy currentLocationAddress currentLocationUpdatedAt");
+
+    if (!driver) {
+      return res.status(404).json({ message: "Driver account not found." });
+    }
+
+    res.json(driver);
   }
 );
 
@@ -867,13 +1044,14 @@ app.get("/api/ambulances", auth, async (req, res) => {
   const data = drivers.map(driver => {
     const ambulance = ambulancesByDriverId.get(driver._id.toString()) ||
       ambulancesByDriverName.get(driver.name.trim().toLowerCase());
+    const hasActiveEmergency = Boolean(
+      ambulance && activeAmbulanceIdSet.has(ambulance._id.toString())
+    );
     const status = !ambulance
       ? "Unassigned"
-      : activeAmbulanceIdSet.has(ambulance._id.toString())
+      : hasActiveEmergency
         ? "Busy"
-        : driver.isOnline
-          ? "Available"
-          : "Offline";
+        : ambulance.status;
 
     return {
       driverId: driver._id,
@@ -881,6 +1059,7 @@ app.get("/api/ambulances", auth, async (req, res) => {
       code: ambulance?.code || null,
       driverName: driver.name,
       isOnline: driver.isOnline === true,
+      hasActiveEmergency,
       status
     };
   });
@@ -894,9 +1073,9 @@ app.patch(
   allowRoles("Admin"),
   async (req, res) => {
     const { status } = req.body;
-    if (!["Available", "Offline"].includes(status)) {
+    if (!["Available", "Busy", "Offline"].includes(status)) {
       return res.status(400).json({
-        message: "Ambulance status must be Available or Offline."
+        message: "Ambulance status must be Available, Busy or Offline."
       });
     }
 
@@ -906,10 +1085,13 @@ app.patch(
       return res.status(404).json({ message: "Ambulance not found." });
     }
 
-    if (item.status === "Busy" || await Emergency.exists({
+    const activeEmergency = await Emergency.exists({
       ambulance: item._id,
-      status: { $nin: ["Completed", "Cancelled"] }
-    })) {
+      status: { $nin: ["Completed", "Cancelled"] },
+      driverResponse: "Accepted"
+    });
+
+    if (activeEmergency && status !== "Busy") {
       return res.status(409).json({
         message: "An ambulance handling an active emergency cannot be changed."
       });
@@ -925,8 +1107,32 @@ app.patch(
       });
     }
 
-    await setDriverOnlineStatus(driver, status === "Available");
-    const updatedItem = await Ambulance.findById(item._id);
+    const updatedItem = await Ambulance.findOneAndUpdate(
+      {
+        _id: item._id,
+        ...(status !== "Busy" ? { availabilityLocked: { $ne: true } } : {})
+      },
+      {
+        $set: {
+          status,
+          availabilityLocked: Boolean(activeEmergency)
+        }
+      },
+      { new: true }
+    );
+
+    if (!updatedItem) {
+      return res.status(409).json({
+        message: "This ambulance is locked to an active emergency."
+      });
+    }
+
+    if (status === "Available") {
+      await dispatchWaitingEmergencies();
+    } else {
+      await releasePendingEmergenciesForDriver(driver);
+    }
+
     res.json(updatedItem);
   }
 );
@@ -1037,51 +1243,132 @@ app.patch(
 
 // CREATE SOS EMERGENCY
 
+async function createEmergencyForUser(user, body) {
+  const {
+    requestId,
+    emergencyType,
+    details,
+    location,
+    latitude,
+    longitude,
+    locationAccuracy,
+    locationFallback
+  } = body;
+
+  if (
+    typeof emergencyType !== "string" ||
+    !emergencyType.trim() ||
+    typeof location !== "string" ||
+    !location.trim()
+  ) {
+    const error = new Error("Emergency type and location are required.");
+    error.status = 400;
+    throw error;
+  }
+
+  const normalizedRequestId = typeof requestId === "string" && requestId.trim()
+    ? requestId.trim()
+    : `MR-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const existing = await Emergency.findOne({ requestId: normalizedRequestId });
+  if (existing) {
+    return Emergency.findById(existing._id)
+      .populate("ambulance")
+      .populate("hospital")
+      .populate("patient", "name email phone mobileNumber")
+      .populate("assignedDriver", "name email phone profilePhoto");
+  }
+
+  const validLatitude = typeof latitude === "number" && Number.isFinite(latitude)
+    ? latitude
+    : null;
+  const validLongitude = typeof longitude === "number" && Number.isFinite(longitude)
+    ? longitude
+    : null;
+  const validAccuracy = typeof locationAccuracy === "number" && Number.isFinite(locationAccuracy)
+    ? locationAccuracy
+    : null;
+  const hasValidCoordinates =
+    validLatitude !== null &&
+    validLongitude !== null &&
+    validLatitude >= -90 &&
+    validLatitude <= 90 &&
+    validLongitude >= -180 &&
+    validLongitude <= 180 &&
+    (validAccuracy === null || validAccuracy >= 0);
+
+  if (user.role === "Patient" && !hasValidCoordinates && locationFallback !== true) {
+    const error = new Error("Valid patient latitude and longitude are required.");
+    error.status = 400;
+    throw error;
+  }
+
+  const patient = user.role === "Patient"
+    ? await User.findById(user.id).select("name email phone mobileNumber")
+    : null;
+
+  if (user.role === "Patient" && !patient) {
+    const error = new Error("Patient account could not be verified.");
+    error.status = 401;
+    throw error;
+  }
+
+  try {
+    const emergency = await Emergency.create({
+      requestId: normalizedRequestId,
+      requestCode: normalizedRequestId,
+      patientName: patient ? patient.name : user.name,
+      patientPhone: patient ? (patient.phone || patient.mobileNumber || "") : "",
+      patient: patient ? patient._id : null,
+      patientEmail: patient ? patient.email : undefined,
+      emergencyType: emergencyType.trim(),
+      details: typeof details === "string" ? details.trim() : "",
+      location: location.trim(),
+      ...(hasValidCoordinates
+        ? {
+          pickupCoordinates: {
+            latitude: validLatitude,
+            longitude: validLongitude,
+            accuracy: validAccuracy
+          }
+        }
+        : {}),
+      status: "PENDING",
+      requestStatus: "PENDING",
+      driverResponse: "Waiting"
+    });
+
+    await dispatchEmergencyToNextDriver(emergency._id);
+
+    return Emergency.findById(emergency._id)
+      .populate("ambulance")
+      .populate("hospital")
+      .populate("patient", "name email phone mobileNumber")
+      .populate("assignedDriver", "name email phone profilePhoto");
+  } catch (error) {
+    if (error.code === 11000) {
+      const concurrent = await Emergency.findOne({ requestId: normalizedRequestId });
+      if (concurrent) {
+        return Emergency.findById(concurrent._id)
+          .populate("ambulance")
+          .populate("hospital")
+          .populate("patient", "name email phone mobileNumber")
+          .populate("assignedDriver", "name email phone profilePhoto");
+      }
+    }
+    throw error;
+  }
+}
+
 app.post(
   "/api/emergencies",
   auth,
   allowRoles("Patient", "Admin"),
   async (req, res) => {
     try {
-      const { emergencyType, details, location } = req.body;
-
-      if (!emergencyType || !location) {
-        return res.status(400).json({
-          message: "Emergency type and location are required."
-        });
-      }
-
-      const patient = req.user.role === "Patient"
-        ? await User.findById(req.user.id).select("name email")
-        : null;
-
-      if (req.user.role === "Patient" && !patient) {
-        return res.status(401).json({ message: "Patient account could not be verified." });
-      }
-
-      const emergency = await Emergency.create({
-        requestCode: "MR-" + Date.now().toString().slice(-7),
-        patientName: patient ? patient.name : req.user.name,
-        patient: patient ? patient._id : null,
-        patientEmail: patient ? patient.email : undefined,
-        emergencyType,
-        details: details || "",
-        location,
-        status: "Requested",
-        driverResponse: "Waiting"
-      });
-
-      await dispatchEmergencyToNextDriver(emergency._id);
-
-      const result = await Emergency.findById(emergency._id)
-        .populate("ambulance")
-        .populate("hospital")
-        .populate("patient", "name email")
-        .populate("assignedDriver", "name email phone");
-
+      const result = await createEmergencyForUser(req.user, req.body);
       res.status(201).json(result);
     } catch (error) {
-      res.status(500).json({ message: error.message });
+      res.status(error.status || 500).json({ message: error.message });
     }
   }
 );
@@ -1099,7 +1386,7 @@ app.get("/api/emergencies", auth, async (req, res) => {
   const query = Emergency.find(filter)
     .populate("ambulance hospital")
     .populate("patient", "name email phone mobileNumber bloodGroup address city state pinCode")
-    .populate("assignedDriver", "name email phone")
+    .populate("assignedDriver", "name email phone profilePhoto")
     .sort({ createdAt: -1 });
 
   if (req.user.role === "Admin") {
@@ -1122,7 +1409,17 @@ app.patch(
     if (!emergency) {
       return res.status(404).json({ message: "Emergency not found." });
     }
-    if (["Completed", "Cancelled", "Ambulance Assigned", "En Route", "At Hospital"].includes(emergency.status)) {
+    if (
+      [
+        "Completed",
+        "Cancelled",
+        "Ambulance Assigned",
+        "En Route",
+        "At Hospital",
+        "ACCEPTED",
+        "ASSIGNED"
+      ].includes(emergency.status)
+    ) {
       return res.status(409).json({ message: "This emergency can no longer be reassigned." });
     }
 
@@ -1177,7 +1474,8 @@ app.patch(
 
       emergency.assignedDriver = driver._id;
       emergency.driverResponse = "Pending";
-      emergency.status = "Requested";
+      emergency.status = "SENT_TO_DRIVER";
+      emergency.requestStatus = "SENT_TO_DRIVER";
       emergency.ambulance = null;
       emergency.offeredDrivers = emergency.offeredDrivers || [];
       if (!emergency.offeredDrivers.some(id => id.toString() === driver._id.toString())) {
@@ -1190,7 +1488,8 @@ app.patch(
       );
       emergency.assignedDriver = null;
       emergency.driverResponse = "Waiting";
-      emergency.status = "Requested";
+      emergency.status = "PENDING";
+      emergency.requestStatus = "PENDING";
       emergency.ambulance = null;
     }
 
@@ -1203,12 +1502,16 @@ app.patch(
     const result = await Emergency.findById(emergency._id)
       .populate("ambulance")
       .populate("patient", "name email phone mobileNumber bloodGroup address city state pinCode")
-      .populate("assignedDriver", "name email phone");
+      .populate("assignedDriver", "name email phone profilePhoto");
 
     if (result.assignedDriver) {
-      sendRealtimeEvent(result.assignedDriver._id, { type: "sos_offer", emergency: result });
+      sendRealtimeEvent(result.assignedDriver._id, "sos:new-request", {
+        emergency: result
+      });
     } else {
-      sendRealtimeEvent(result.patient, { type: "sos_forwarded", emergency: result });
+      sendRealtimeEvent(result.patient, "sos:forwarded", {
+        emergency: result
+      });
     }
 
     res.json(result);
@@ -1238,9 +1541,17 @@ app.patch(
           $set: {
             assignedDriver: null,
             driverResponse: "Rejected",
-            status: "Requested"
+            status: "DISMISSED",
+            requestStatus: "DISMISSED"
           },
-          $addToSet: { offeredDrivers: req.user.id }
+          $addToSet: {
+            offeredDrivers: req.user.id,
+            driverResponseHistory: {
+              driver: req.user.id,
+              action: "Dismissed",
+              respondedAt: new Date()
+            }
+          }
         },
         { new: true }
       );
@@ -1254,9 +1565,15 @@ app.patch(
         { $set: { pendingEmergency: null } }
       );
       const nextDriverOffer = await dispatchEmergencyToNextDriver(rejected._id);
-      sendRealtimeEvent(rejected.patient, {
-        type: "sos_forwarded",
+      sendRealtimeEvent(rejected.patient, "sos:dismissed", {
         emergency: nextDriverOffer
+      });
+      sendRealtimeEvent(rejected.patient, "sos:forwarded", {
+        emergency: nextDriverOffer
+      });
+      sendRealtimeEvent(rejected.patient, "sos:status-update", {
+        emergency: nextDriverOffer,
+        status: nextDriverOffer?.requestStatus || "FORWARDING"
       });
 
       return res.json({
@@ -1282,7 +1599,12 @@ app.patch(
         ],
         status: "Available"
       },
-      { $set: { status: "Busy" } },
+      {
+        $set: {
+          status: "Busy",
+          availabilityLocked: true
+        }
+      },
       { new: true, sort: { code: 1 } }
     );
     if (!ambulance) {
@@ -1294,9 +1616,18 @@ app.patch(
       {
         $set: {
           driverResponse: "Accepted",
-          status: "Ambulance Assigned",
+          status: "ACCEPTED",
+          requestStatus: "ACCEPTED",
           ambulance: ambulance._id,
-          etaMinutes: 12
+          etaMinutes: 12,
+          acceptedAt: new Date()
+        },
+        $push: {
+          driverResponseHistory: {
+            driver: req.user.id,
+            action: "Accepted",
+            respondedAt: new Date()
+          }
         }
       },
       { new: true }
@@ -1305,9 +1636,51 @@ app.patch(
     if (!accepted) {
       await Ambulance.updateOne(
         { _id: ambulance._id, status: "Busy" },
-        { $set: { status: driver.isOnline ? "Available" : "Offline" } }
+        {
+          $set: {
+            status: driver.isOnline ? "Available" : "Offline",
+            availabilityLocked: false
+          }
+        }
       );
       return res.status(409).json({ message: "This SOS is no longer waiting for your response." });
+    }
+
+    const assigned = await Emergency.findOneAndUpdate(
+      {
+        _id: accepted._id,
+        driverResponse: "Accepted",
+        requestStatus: "ACCEPTED"
+      },
+      {
+        $set: {
+          status: "ASSIGNED",
+          requestStatus: "ASSIGNED"
+        }
+      },
+      { new: true }
+    );
+
+    if (!assigned) {
+      await Emergency.updateOne(
+        { _id: accepted._id, driverResponse: "Accepted" },
+        { $set: { driverResponse: "Rejected", status: "PENDING", requestStatus: "PENDING" } }
+      );
+      await Ambulance.updateOne(
+        { _id: ambulance._id, status: "Busy" },
+        {
+          $set: {
+            status: driver.isOnline ? "Available" : "Offline",
+            availabilityLocked: false
+          }
+        }
+      );
+      await User.updateOne(
+        { _id: driver._id, pendingEmergency: accepted._id },
+        { $set: { pendingEmergency: null } }
+      );
+      await dispatchEmergencyToNextDriver(accepted._id);
+      return res.status(409).json({ message: "The SOS assignment could not be completed." });
     }
 
     await User.updateOne(
@@ -1315,14 +1688,19 @@ app.patch(
       { $set: { pendingEmergency: null } }
     );
 
-    const result = await Emergency.findById(accepted._id)
+    const result = await Emergency.findById(assigned._id)
       .populate("ambulance")
       .populate("hospital")
-      .populate("patient", "name email")
-      .populate("assignedDriver", "name email phone");
+      .populate("patient", "name email phone mobileNumber")
+      .populate("assignedDriver", "name email phone profilePhoto");
 
-    sendRealtimeEvent(accepted.patient, { type: "sos_accepted", emergency: result });
-    sendRealtimeEvent(driver._id, { type: "sos_accepted", emergency: result });
+    sendRealtimeEvent(assigned.patient, "sos:accepted", { emergency: result });
+    sendRealtimeEvent(assigned.patient, "sos:assigned", { emergency: result });
+    sendRealtimeEvent(assigned.patient, "sos:status-update", {
+      emergency: result,
+      status: "ASSIGNED"
+    });
+    sendRealtimeEvent(driver._id, "sos:accepted", { emergency: result });
 
     res.json(result);
   }
@@ -1369,7 +1747,10 @@ app.patch(
         : null;
       await Ambulance.findByIdAndUpdate(
         item.ambulance,
-        { status: driver?.isOnline ? "Available" : "Offline" }
+        {
+          status: driver?.isOnline ? "Available" : "Offline",
+          availabilityLocked: false
+        }
       );
     }
 
@@ -1406,33 +1787,57 @@ mongoose.connect(process.env.MONGODB_URI)
       expireStaleDrivers().catch(error => {
         console.error("Could not expire stale driver sessions:", error.message);
       });
+      expireStalePendingEmergencies()
+        .then(() => dispatchWaitingEmergencies())
+        .catch(error => {
+          console.error("Could not expire stale SOS offers:", error.message);
+        });
     }, 30000);
 
     const server = http.createServer(app);
-    const realtimeServer = new WebSocket.Server({ server, path: "/ws" });
-
-    realtimeServer.on("connection", (socket, request) => {
-      const url = new URL(request.url, `http://${request.headers.host}`);
-      const token = url.searchParams.get("token");
-
-      try {
-        const payload = jwt.verify(token, process.env.JWT_SECRET);
-        const userId = payload.id;
-        const clients = sosClients.get(userId) || [];
-        clients.push(socket);
-        sosClients.set(userId, clients);
-
-        socket.on("close", () => {
-          const remaining = (sosClients.get(userId) || []).filter(client => client !== socket);
-          if (remaining.length) {
-            sosClients.set(userId, remaining);
-          } else {
-            sosClients.delete(userId);
-          }
-        });
-      } catch {
-        socket.close(1008, "Unauthorized");
+    realtimeServer = new SocketServer(server, {
+      cors: {
+        origin: corsOrigin,
+        methods: ["GET", "POST"]
       }
+    });
+
+    realtimeServer.use((socket, next) => {
+      try {
+        const token = socket.handshake.auth?.token;
+        const payload = jwt.verify(token, process.env.JWT_SECRET);
+        socket.data.user = payload;
+        next();
+      } catch {
+        next(new Error("Unauthorized"));
+      }
+    });
+
+    realtimeServer.on("connection", socket => {
+      const user = socket.data.user;
+      socket.join(`user:${user.id}`);
+
+      socket.on("sos:create", async (payload, acknowledge) => {
+        try {
+          if (!["Patient", "Admin"].includes(user.role)) {
+            const error = new Error("Only patient or admin accounts can create SOS requests.");
+            error.status = 403;
+            throw error;
+          }
+          const emergency = await createEmergencyForUser(user, payload || {});
+          if (typeof acknowledge === "function") {
+            acknowledge({ ok: true, emergency });
+          }
+        } catch (error) {
+          if (typeof acknowledge === "function") {
+            acknowledge({
+              ok: false,
+              message: error.message,
+              status: error.status || 500
+            });
+          }
+        }
+      });
     });
 
     server.listen(PORT, () => {

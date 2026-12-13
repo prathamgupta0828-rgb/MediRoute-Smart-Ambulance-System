@@ -1,6 +1,8 @@
 
 import React, { useEffect, useRef, useState } from "react";
+import { io } from "socket.io-client";
 import { apiRequest } from "./api";
+import { useLocation } from "./useLocation";
 import "./App.css";
 
 const DEMO_USERS = [
@@ -9,11 +11,247 @@ const DEMO_USERS = [
   { label: "Driver", email: "driver@mediroute.com", icon: "🚑", description: "Manage ambulance availability" },
   { label: "Hospital", email: "hospital@mediroute.com", icon: "✚", description: "Update hospital resources" }
 ];
+const PENDING_OFFER_TIMEOUT_MS = 120000;
+
+function createSOSRequestId() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `MR-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getRealtimeUrl() {
+  const apiUrl = import.meta.env.VITE_API_URL;
+  if (apiUrl && /^https?:\/\//.test(apiUrl)) {
+    return new URL(apiUrl, window.location.href).origin;
+  }
+  if (window.location.port === "5173") {
+    return `${window.location.protocol}//${window.location.hostname}:5000`;
+  }
+  return window.location.origin;
+}
+
+function formatSOSCoordinates(coordinates) {
+  return `Latitude ${coordinates.latitude.toFixed(5)}, Longitude ${coordinates.longitude.toFixed(5)}`;
+}
+
+function calculateDistanceKm(from, to) {
+  const earthRadiusKm = 6371;
+  const radians = degrees => degrees * Math.PI / 180;
+  const latitudeDifference = radians(to.latitude - from.latitude);
+  const longitudeDifference = radians(to.longitude - from.longitude);
+  const a =
+    Math.sin(latitudeDifference / 2) ** 2 +
+    Math.cos(radians(from.latitude)) *
+      Math.cos(radians(to.latitude)) *
+      Math.sin(longitudeDifference / 2) ** 2;
+  return earthRadiusKm * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function readStoredUser() {
+  try {
+    const storedUser = JSON.parse(localStorage.getItem("mediroute_user") || "null");
+    if (
+      !storedUser ||
+      typeof storedUser !== "object" ||
+      !storedUser.id ||
+      !storedUser.name ||
+      !storedUser.role
+    ) {
+      return null;
+    }
+    return storedUser;
+  } catch {
+    return null;
+  }
+}
+
+const LANGUAGE_TEXT = {
+  English: {},
+  Hindi: {
+    "Overview": "अवलोकन",
+    "Emergency SOS": "आपातकालीन SOS",
+    "My Dashboard": "मेरा डैशबोर्ड",
+    "My Profile": "मेरी प्रोफ़ाइल",
+    "Hospitals": "अस्पताल",
+    "Log out": "लॉग आउट",
+    "Good day": "नमस्ते",
+    "EMERGENCY RESPONSE NETWORK": "आपातकालीन प्रतिक्रिया नेटवर्क",
+    "Every second": "हर पल",
+    "matters.": "महत्वपूर्ण है।",
+    "Coordinate emergency care with confidence.": "विश्वास के साथ आपातकालीन देखभाल का समन्वय करें।",
+    "PATIENT SERVICES": "रोगी सेवाएँ",
+    "Request emergency assistance": "आपातकालीन सहायता का अनुरोध करें",
+    "READY": "तैयार",
+    "Emergency type": "आपातकाल का प्रकार",
+    "Your detected location": "आपका पता लगाया गया स्थान",
+    "Additional details": "अतिरिक्त विवरण",
+    "Describe the emergency briefly...": "आपातकाल का संक्षिप्त विवरण दें...",
+    "Sending request...": "अनुरोध भेजा जा रहा है...",
+    "SEND EMERGENCY SOS": "आपातकालीन SOS भेजें"
+  },
+  Marathi: {
+    "Overview": "आढावा",
+    "Emergency SOS": "तातडीचा SOS",
+    "My Dashboard": "माझा डॅशबोर्ड",
+    "My Profile": "माझी प्रोफाइल",
+    "Hospitals": "रुग्णालये",
+    "Log out": "लॉग आउट",
+    "Good day": "नमस्कार",
+    "EMERGENCY RESPONSE NETWORK": "तातडीची प्रतिसाद नेटवर्क",
+    "Every second": "प्रत्येक क्षण",
+    "matters.": "महत्त्वाचा आहे.",
+    "Coordinate emergency care with confidence.": "विश्वासाने तातडीच्या उपचारांचे समन्वय करा.",
+    "PATIENT SERVICES": "रुग्ण सेवा",
+    "Request emergency assistance": "तातडीच्या मदतीची विनंती करा",
+    "READY": "तयार",
+    "Emergency type": "तातडीचा प्रकार",
+    "Your detected location": "तुमचे शोधलेले स्थान",
+    "Additional details": "अतिरिक्त तपशील",
+    "Describe the emergency briefly...": "तातडीचे थोडक्यात वर्णन करा...",
+    "Sending request...": "विनंती पाठवत आहे...",
+    "SEND EMERGENCY SOS": "तातडीचा SOS पाठवा"
+  },
+  Gujarati: {
+    "Overview": "ઝાંખી",
+    "Emergency SOS": "કટોકટી SOS",
+    "My Dashboard": "મારું ડેશબોર્ડ",
+    "My Profile": "મારી પ્રોફાઇલ",
+    "Hospitals": "હોસ્પિટલો",
+    "Log out": "લૉગ આઉટ",
+    "Good day": "નમસ્તે",
+    "EMERGENCY RESPONSE NETWORK": "કટોકટી પ્રતિસાદ નેટવર્ક",
+    "Every second": "દરેક ક્ષણ",
+    "matters.": "મહત્વપૂર્ણ છે.",
+    "Coordinate emergency care with confidence.": "વિશ્વાસ સાથે કટોકટી સારવારનું સંકલન કરો.",
+    "PATIENT SERVICES": "રોગી સેવાઓ",
+    "Request emergency assistance": "કટોકટી સહાય માટે વિનંતી કરો",
+    "READY": "તયાર",
+    "Emergency type": "કટોકટીનો પ્રકાર",
+    "Your detected location": "તમારું શોધાયેલ સ્થાન",
+    "Additional details": "વધારાની વિગતો",
+    "Describe the emergency briefly...": "કટોકટીનું સંક્ષિપ્ત વર્ણન કરો...",
+    "Sending request...": "વિનંતી મોકલી રહ્યા છીએ...",
+    "SEND EMERGENCY SOS": "કટોકટી SOS મોકલો"
+  },
+  Tamil: {
+    "Overview": "மேலோட்டம்",
+    "Emergency SOS": "அவசர SOS",
+    "My Dashboard": "என் டாஷ்போர்டு",
+    "My Profile": "என் சுயவிவரம்",
+    "Hospitals": "மருத்துவமனைகள்",
+    "Log out": "வெளியேறு",
+    "Good day": "வணக்கம்",
+    "EMERGENCY RESPONSE NETWORK": "அவசர பதில் நெட்வொர்க்",
+    "Every second": "ஒவ்வொரு நொடியும்",
+    "matters.": "முக்கியம்.",
+    "Coordinate emergency care with confidence.": "நம்பிக்கையுடன் அவசர பராமரிப்பை ஒருங்கிணைக்கவும்.",
+    "PATIENT SERVICES": "நோயாளர் சேவைகள்",
+    "Request emergency assistance": "அவசர உதவியை கோருங்கள்",
+    "READY": "தயார்",
+    "Emergency type": "அவசர வகை",
+    "Your detected location": "கண்டறியப்பட்ட உங்கள் இடம்",
+    "Additional details": "கூடுதல் விவரங்கள்",
+    "Describe the emergency briefly...": "அவசரநிலையை சுருக்கமாக விவரிக்கவும்...",
+    "Sending request...": "கோரிக்கை அனுப்பப்படுகிறது...",
+    "SEND EMERGENCY SOS": "அவசர SOS அனுப்பு"
+  },
+  Telugu: {
+    "Overview": "అవలోకనం",
+    "Emergency SOS": "అత్యవసర SOS",
+    "My Dashboard": "నా డాష్‌బోర్డ్",
+    "My Profile": "నా ప్రొఫైల్",
+    "Hospitals": "ఆసుపత్రులు",
+    "Log out": "లాగ్ అవుట్",
+    "Good day": "నమస్కారం",
+    "EMERGENCY RESPONSE NETWORK": "అత్యవసర ప్రతిస్పందన నెట్‌వర్క్",
+    "Every second": "ప్రతి క్షణం",
+    "matters.": "ముఖ్యమైనది.",
+    "Coordinate emergency care with confidence.": "విశ్వాసంతో అత్యవసర చికిత్సను సమన్వయ పరచండి.",
+    "PATIENT SERVICES": "రోగి సేవలు",
+    "Request emergency assistance": "అత్యవసర సహాయం కోసం అభ్యర్థించండి",
+    "READY": "సిద్ధం",
+    "Emergency type": "అత్యవసర రకం",
+    "Your detected location": "కనుగొనబడిన మీ స్థానం",
+    "Additional details": "అదనపు వివరాలు",
+    "Describe the emergency briefly...": "అత్యవసర పరిస్థితిని సంక్షిప్తంగా వివరించండి...",
+    "Sending request...": "అభ్యర్థన పంపబడుతోంది...",
+    "SEND EMERGENCY SOS": "అత్యవసర SOS పంపండి"
+  },
+  Kannada: {
+    "Overview": "ಅವಲೋಕನ",
+    "Emergency SOS": "ತುರ್ತು SOS",
+    "My Dashboard": "ನನ್ನ ಡ್ಯಾಶ್‌ಬೋರ್ಡ್",
+    "My Profile": "ನನ್ನ ಪ್ರೊಫೈಲ್",
+    "Hospitals": "ಆಸ್ಪತ್ರಿಗಳು",
+    "Log out": "ಲಾಗ್ ಔಟ್",
+    "Good day": "ನಮಸ್ಕಾರ",
+    "EMERGENCY RESPONSE NETWORK": "ತುರ್ತು ಪ್ರತಿಕ್ರಿಯೆ ಜಾಲ",
+    "Every second": "ಪ್ರತಿ ಕ್ಷಣ",
+    "matters.": "ಮುಖ್ಯ.",
+    "Coordinate emergency care with confidence.": "ವಿಶ್ವಾಸದಿಂದ ತುರ್ತು ಆರೈಕೆಯನ್ನು ಸಮನ್ವಯಿಸಿ.",
+    "PATIENT SERVICES": "ರೋಗಿ ಸೇವೆಗಳು",
+    "Request emergency assistance": "ತುರ್ತು ಸಹಾಯಕ್ಕಾಗಿ ವಿನಂತಿಸಿ",
+    "READY": "ಸಿದ್ಧ",
+    "Emergency type": "ತುರ್ತು ವಿಧ",
+    "Your detected location": "ಪತ್ತೆಯಾದ ನಿಮ್ಮ ಸ್ಥಳ",
+    "Additional details": "ಹೆಚ್ಚುವರಿ ವಿವರಗಳು",
+    "Describe the emergency briefly...": "ತುರ್ತು ಪರಿಸ್ಥಿತಿಯನ್ನು ಸಂಕ್ಷಿಪ್ತವಾಗಿ ವಿವರಿಸಿ...",
+    "Sending request...": "ವಿನಂತಿ ಕಳುಹಿಸಲಾಗುತ್ತಿದೆ...",
+    "SEND EMERGENCY SOS": "ತುರ್ತು SOS ಕಳುಹಿಸಿ"
+  }
+};
+
+function translateText(text, language) {
+  return LANGUAGE_TEXT[language]?.[text] || text;
+}
+
+function LocationDisplay({ location, title }) {
+  const success = location.status === "success";
+  const warning = ["denied", "unavailable", "timeout", "unsupported"].includes(location.status);
+  const statusClass = success ? "success" : warning ? "warning" : "detecting";
+  const coordinates = location.coordinates;
+
+  return (
+    <div className={`location-card ${statusClass}`} aria-live="polite">
+      <div className="location-card-icon" aria-hidden="true">📍</div>
+      <div className="location-card-content">
+        <div className="location-card-heading">
+          <span>{title}</span>
+          <span className={`location-status ${statusClass}`}>
+            <i></i>
+            {location.message || "Detecting Location..."}
+          </span>
+        </div>
+        <strong className="location-address">
+          {location.address || location.displayText || location.message || "Detecting Location..."}
+        </strong>
+        {location.address && coordinates && (
+          <small className="location-coordinates">
+            {coordinates.latitude.toFixed(5)}, {coordinates.longitude.toFixed(5)}
+          </small>
+        )}
+        {coordinates?.accuracy !== null && coordinates?.accuracy !== undefined && (
+          <small className="location-accuracy">
+            Accuracy: ±{Math.round(coordinates.accuracy)} m
+          </small>
+        )}
+        {location.addressError && (
+          <small className="location-address-error">{location.addressError}</small>
+        )}
+        <button
+          className="refresh-btn location-refresh-btn"
+          type="button"
+          onClick={location.refresh}
+          disabled={location.status === "detecting"}
+        >
+          ↻ Refresh Location
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function App() {
-  const [user, setUser] = useState(
-    JSON.parse(localStorage.getItem("mediroute_user") || "null")
-  );
+  const [user, setUser] = useState(readStoredUser);
   const [selectedRole, setSelectedRole] = useState(null);
   const [authMode, setAuthMode] = useState("login");
   const [email, setEmail] = useState("");
@@ -26,6 +264,7 @@ function App() {
   const [language, setLanguage] = useState(
     localStorage.getItem("mediroute_language") || "English"
   );
+  const t = text => translateText(text, language);
   const [profile, setProfile] = useState({
     firstName: "",
     middleName: "",
@@ -59,24 +298,18 @@ function App() {
     users: []
   });
   const [emergencyType, setEmergencyType] = useState("Medical Emergency");
-  const [location, setLocation] = useState("");
-  const [details, setDetails] = useState("");
   const [loading, setLoading] = useState(false);
+  const [sendingSOS, setSendingSOS] = useState(false);
+  const [manualLocation, setManualLocation] = useState("");
+  const [locationFallbackEnabled, setLocationFallbackEnabled] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [driverAvailabilityLoading, setDriverAvailabilityLoading] = useState(false);
   const [updatingAvailabilityId, setUpdatingAvailabilityId] = useState(null);
   const [message, setMessage] = useState("");
   const [driverAlert, setDriverAlert] = useState(null);
   const [patientAlert, setPatientAlert] = useState(null);
+  const [sosConfirmation, setSOSConfirmation] = useState(null);
   const [respondingEmergencyId, setRespondingEmergencyId] = useState(null);
-  const [editingEmergencyId, setEditingEmergencyId] = useState(null);
-  const [emergencyEdit, setEmergencyEdit] = useState({
-    emergencyType: "",
-    location: "",
-    details: "",
-    assignedDriverId: ""
-  });
-  const [savingEmergencyEdit, setSavingEmergencyEdit] = useState(false);
   const [driverSoundEnabled, setDriverSoundEnabled] = useState(false);
   const [activeNav, setActiveNav] = useState("Overview");
   const [userSearch, setUserSearch] = useState("");
@@ -88,10 +321,56 @@ function App() {
   const knownEmergencyIdsRef = useRef(null);
   const knownPatientEmergencyStatesRef = useRef(new Map());
   const currentUserRef = useRef(user);
+  const sosSubmissionInFlightRef = useRef(false);
+  const patientLocation = useLocation({
+    enabled: user?.role === "Patient",
+    autoDetect: user?.role === "Patient"
+  });
+  const driverLocation = useLocation({
+    enabled: user?.role === "Driver",
+    autoDetect: user?.role === "Driver",
+    watch: user?.role === "Driver"
+  });
 
   useEffect(() => {
     currentUserRef.current = user;
   }, [user]);
+
+  useEffect(() => {
+    if (
+      user?.role !== "Driver" ||
+      !driverLocation.coordinates
+    ) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    apiRequest("/driver/location", {
+      method: "POST",
+      body: {
+        latitude: driverLocation.coordinates.latitude,
+        longitude: driverLocation.coordinates.longitude,
+        locationAccuracy: driverLocation.coordinates.accuracy,
+        address: driverLocation.address || driverLocation.displayText
+      }
+    }).catch(error => {
+      if (!cancelled) {
+        setMessage(`Could not save driver location: ${error.message}`);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user?.id,
+    user?.role,
+    driverLocation.coordinates?.latitude,
+    driverLocation.coordinates?.longitude,
+    driverLocation.coordinates?.accuracy,
+    driverLocation.address,
+    driverLocation.displayText
+  ]);
 
   async function authenticate(event) {
     event.preventDefault();
@@ -128,6 +407,7 @@ function App() {
       localStorage.setItem("mediroute_token", result.token);
       localStorage.setItem("mediroute_user", JSON.stringify(result.user));
       setUser(result.user);
+      setActiveNav("Overview");
       setMessage(isSignup ? "Your account has been created." : "Welcome to MediRoute!");
     } catch (error) {
       setMessage(error.message);
@@ -160,6 +440,7 @@ function App() {
     knownEmergencyIdsRef.current = null;
     localStorage.removeItem("mediroute_token");
     localStorage.removeItem("mediroute_user");
+    setActiveNav("Overview");
     setUser(null);
     setSelectedRole(null);
     setAuthMode("login");
@@ -330,6 +611,14 @@ function App() {
         method: "PATCH",
         body: { status }
       });
+      setData(current => ({
+        ...current,
+        ambulances: current.ambulances.map(ambulance =>
+          ambulance.ambulanceId === item.ambulanceId
+            ? { ...ambulance, status }
+            : ambulance
+        )
+      }));
       if (await loadData()) {
         setMessage(`${item.driverName}'s ambulance is now ${status.toLowerCase()}.`);
       }
@@ -399,13 +688,14 @@ function App() {
 
   async function enableDriverAlerts() {
     try {
-      if (!window.AudioContext) {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) {
         setMessage("Sound alerts are not supported in this browser.");
         return;
       }
 
       if (!audioContextRef.current) {
-        audioContextRef.current = new window.AudioContext();
+        audioContextRef.current = new AudioContextClass();
       }
 
       await audioContextRef.current.resume();
@@ -447,15 +737,24 @@ function App() {
     });
   }
 
-  function startDriverAlarm() {
+  async function startDriverAlarm() {
     if (
       !audioContextRef.current ||
-      audioContextRef.current.state !== "running" ||
       driverAlarmIntervalRef.current !== null
     ) {
       return;
     }
 
+    try {
+      if (audioContextRef.current.state !== "running") {
+        await audioContextRef.current.resume();
+      }
+    } catch (error) {
+      setMessage(`Could not start SOS alarm: ${error.message}`);
+      return;
+    }
+
+    if (audioContextRef.current.state !== "running") return;
     playDriverAlarm();
     driverAlarmIntervalRef.current = window.setInterval(playDriverAlarm, 1500);
   }
@@ -473,54 +772,80 @@ function App() {
     const token = localStorage.getItem("mediroute_token");
     if (!token) return undefined;
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const websocketHost = import.meta.env.VITE_API_URL
-      ? new URL(import.meta.env.VITE_API_URL, window.location.href).host
-      : window.location.port === "5173"
-        ? `${window.location.hostname}:5000`
-        : window.location.host;
-    const socket = new WebSocket(`${protocol}//${websocketHost}/ws?token=${encodeURIComponent(token)}`);
+    const socket = io(getRealtimeUrl(), {
+      auth: { token },
+      transports: ["websocket", "polling"],
+      reconnection: true
+    });
     sosSocketRef.current = socket;
 
-    socket.onmessage = event => {
-      try {
-        const update = JSON.parse(event.data);
-        const emergency = update.emergency;
+    socket.on("sos:new-request", ({ emergency }) => {
+      if (!emergency || user.role !== "Driver") return;
+      setDriverAlert({ ...emergency, newCount: 1 });
+      setMessage(`New emergency SOS: ${emergency.patientName} — ${emergency.location}`);
+      if (driverSoundEnabledRef.current) startDriverAlarm();
+    });
 
-        if (update.type === "sos_offer" && emergency && user.role === "Driver") {
-          setDriverAlert({ ...emergency, newCount: 1 });
-          setMessage(`New emergency SOS: ${emergency.patientName} — ${emergency.location}`);
-          if (driverSoundEnabledRef.current) startDriverAlarm();
-        } else if (update.type === "sos_accepted" && emergency) {
-          if (user.role === "Patient") {
-            const driverName = emergency.assignedDriver?.name || "your assigned driver";
-            const phone = emergency.assignedDriver?.phone || "not available";
-            const vehicle = emergency.ambulance?.code || "not assigned";
-            setPatientAlert(emergency);
-            setMessage(
-              `Your ambulance request has been accepted successfully! Your assigned driver is ${driverName}, Contact: ${phone}, Ambulance Number: ${vehicle}.`
-            );
-          }
-          if (user.role === "Driver") {
-            stopDriverAlarm();
-            setDriverAlert(null);
-            setMessage(`SOS accepted. Ambulance ${emergency.ambulance?.code || ""} is assigned to you.`);
-          }
-          loadData();
-        } else if (update.type === "sos_forwarded") {
-          loadData();
-        }
-      } catch {
-        // Ignore malformed realtime messages.
+    socket.on("sos:accepted", ({ emergency }) => {
+      if (!emergency) return;
+      if (user.role === "Patient") {
+        setPatientAlert(emergency);
+        setSOSConfirmation(current =>
+          current?._id === emergency._id ? emergency : current
+        );
+        setMessage("AMBULANCE CONFIRMED! Your assigned driver details are available.");
       }
-    };
+      if (user.role === "Driver") {
+        stopDriverAlarm();
+        setDriverAlert(null);
+        setMessage(`SOS accepted. Ambulance ${emergency.ambulance?.code || ""} is assigned to you.`);
+      }
+      loadData();
+    });
 
-    socket.onclose = () => {
-      if (sosSocketRef.current === socket) sosSocketRef.current = null;
-    };
+    socket.on("sos:assigned", ({ emergency }) => {
+      if (!emergency || user.role !== "Patient") return;
+      setPatientAlert(emergency);
+      setSOSConfirmation(emergency);
+      setMessage("AMBULANCE CONFIRMED!");
+      loadData();
+    });
+
+    socket.on("sos:dismissed", () => {
+      if (user.role === "Patient") {
+        setMessage("A driver dismissed the request. We are forwarding it to the next available ambulance.");
+      }
+    });
+
+    socket.on("sos:forwarded", () => {
+      loadData();
+    });
+
+    socket.on("sos:no-driver-available", ({ emergency }) => {
+      if (user.role !== "Patient") return;
+      setSOSConfirmation(current =>
+        current?._id === emergency?._id ? emergency : current
+      );
+      setMessage("No ambulance available right now. Please wait while we try again.");
+      loadData();
+    });
+
+    socket.on("sos:status-update", ({ emergency }) => {
+      if (!emergency) return;
+      if (user.role === "Patient") {
+        setSOSConfirmation(current =>
+          current?._id === emergency._id ? emergency : current
+        );
+      }
+      loadData();
+    });
+
+    socket.on("connect_error", error => {
+      setMessage(`Realtime connection error: ${error.message}`);
+    });
 
     return () => {
-      socket.close();
+      socket.disconnect();
       if (sosSocketRef.current === socket) sosSocketRef.current = null;
     };
   }, [user?.id, user?.role]);
@@ -627,6 +952,9 @@ function App() {
 
           if (item.driverResponse === "Accepted" && previous?.response !== "Accepted") {
             setPatientAlert(item);
+            setSOSConfirmation(current =>
+              current?._id === item._id ? item : current
+            );
             const driverName = item.assignedDriver?.name || "your assigned driver";
             const phone = item.assignedDriver?.phone || "not available";
             const vehicle = item.ambulance?.code || "not assigned";
@@ -692,22 +1020,94 @@ function App() {
   }, [user?.id, user?.role]);
 
   async function sendSOS() {
+    if (sosSubmissionInFlightRef.current) return;
+
+    const activeEmergency = data.emergencies.find(item => {
+      if (["Completed", "Cancelled"].includes(item.status)) return false;
+      if (item.driverResponse !== "Pending") return true;
+      const updatedAt = new Date(item.updatedAt).getTime();
+      return !Number.isFinite(updatedAt) ||
+        Date.now() - updatedAt < PENDING_OFFER_TIMEOUT_MS;
+    });
+    if (activeEmergency) {
+      setMessage("An emergency request is already active. Please wait for its current status.");
+      return;
+    }
+
+    sosSubmissionInFlightRef.current = true;
+    setSendingSOS(true);
+    setSOSConfirmation({ sending: true });
+    setMessage("Emergency Request Sending...");
+
     try {
-      if (!location.trim()) {
-        setMessage("Please enter your location.");
+      let locationResult = null;
+      try {
+        locationResult = await patientLocation.refresh();
+      } catch {
+        locationResult = null;
+      }
+
+      const coordinates = locationResult?.coordinates || patientLocation.coordinates;
+      const fallbackLocation = manualLocation.trim();
+      const location = locationResult?.address ||
+        patientLocation.address ||
+        (coordinates ? formatSOSCoordinates(coordinates) : fallbackLocation);
+
+      if (!coordinates && !fallbackLocation) {
+        setLocationFallbackEnabled(true);
+        setSOSConfirmation({ error: true, locationError: true });
+        setMessage(
+          patientLocation.message ||
+          "Location permission is required. Enable permission or enter a pickup address."
+        );
         return;
       }
 
-      setLoading(true);
+      const requestId = createSOSRequestId();
+      const body = {
+        requestId,
+        emergencyType,
+        location,
+        ...(coordinates
+          ? {
+            latitude: coordinates.latitude,
+            longitude: coordinates.longitude,
+            locationAccuracy: coordinates.accuracy
+          }
+          : {}),
+        locationFallback: !coordinates
+      };
 
-      const result = await apiRequest("/emergencies", {
-        method: "POST",
-        body: {
-          emergencyType,
-          details,
-          location
+      let result;
+      const socket = sosSocketRef.current;
+      if (socket?.connected) {
+        try {
+          result = await new Promise((resolve, reject) => {
+            const timeoutId = window.setTimeout(
+              () => reject(new Error("Realtime SOS acknowledgement timed out.")),
+              10000
+            );
+            socket.emit("sos:create", body, response => {
+              window.clearTimeout(timeoutId);
+              if (response?.ok) {
+                resolve(response.emergency);
+              } else {
+                reject(new Error(response?.message || "Could not send SOS."));
+              }
+            });
+          });
+        } catch {
+          result = await apiRequest("/emergencies", {
+            method: "POST",
+            body
+          });
         }
-      });
+      } else {
+        result = await apiRequest("/emergencies", {
+          method: "POST",
+          body
+        });
+      }
 
       if (user.role === "Patient") {
         knownPatientEmergencyStatesRef.current.set(result._id, {
@@ -716,16 +1116,18 @@ function App() {
         });
       }
 
-      setMessage(result.driverResponse === "Pending"
-        ? `SOS ${result.requestCode} sent to ${result.assignedDriver?.name || "a driver"} for acceptance.`
-        : `SOS ${result.requestCode} created. Waiting for an available driver.`);
+      setSOSConfirmation(result);
+      setMessage(result.driverResponse === "Waiting"
+        ? "No ambulance available right now. Please wait while we try again."
+        : "Finding Available Ambulance...");
 
-      setDetails("");
       await loadData();
     } catch (error) {
-      setMessage(error.message);
+      setSOSConfirmation({ error: true });
+      setMessage(error.message || "Unable to Send SOS. Please Try Again.");
     } finally {
-      setLoading(false);
+      sosSubmissionInFlightRef.current = false;
+      setSendingSOS(false);
     }
   }
 
@@ -756,56 +1158,6 @@ function App() {
     }
   }
 
-  async function updateEmergency(id, status) {
-    try {
-      await apiRequest(`/emergencies/${id}`, {
-        method: "PATCH",
-        body: { status }
-      });
-      setMessage("Emergency status updated.");
-      await loadData();
-    } catch (error) {
-      setMessage(error.message);
-    }
-  }
-
-  function startEmergencyEdit(item) {
-    setEditingEmergencyId(item._id);
-    setEmergencyEdit({
-      emergencyType: item.emergencyType || "Medical Emergency",
-      location: item.location || "",
-      details: item.details || "",
-      assignedDriverId: item.assignedDriver?._id || ""
-    });
-  }
-
-  function cancelEmergencyEdit() {
-    setEditingEmergencyId(null);
-    setEmergencyEdit({
-      emergencyType: "",
-      location: "",
-      details: "",
-      assignedDriverId: ""
-    });
-  }
-
-  async function saveEmergencyEdit(id) {
-    try {
-      setSavingEmergencyEdit(true);
-      await apiRequest(`/emergencies/${id}/admin-edit`, {
-        method: "PATCH",
-        body: emergencyEdit
-      });
-      cancelEmergencyEdit();
-      setMessage("Emergency request updated and driver assignment sent.");
-      await loadData();
-    } catch (error) {
-      setMessage(error.message);
-    } finally {
-      setSavingEmergencyEdit(false);
-    }
-  }
-
   async function updateHospital(id, updates) {
     try {
       const updatedHospital = await apiRequest(`/hospitals/${id}`, {
@@ -828,10 +1180,17 @@ function App() {
 
   function navigateTo(label, sectionId) {
     setActiveNav(label);
-    document.getElementById(sectionId)?.scrollIntoView({
-      behavior: "smooth",
-      block: "start"
+    window.requestAnimationFrame(() => {
+      document.getElementById(sectionId)?.scrollIntoView({
+        behavior: "smooth",
+        block: "start"
+      });
     });
+  }
+
+  function roleViewClass(label, baseClass = "") {
+    const stateClass = activeNav === label ? "view-active" : "view-hidden";
+    return [baseClass, "role-view", stateClass].filter(Boolean).join(" ");
   }
 
   if (!user) {
@@ -1032,6 +1391,22 @@ function App() {
       );
     return matchesRole && matchesSearch;
   });
+  const activePatientEmergency = data.emergencies.find(item =>
+    !["Completed", "Cancelled"].includes(item.status)
+  );
+  const activeSOSStatus = activePatientEmergency?.driverResponse === "Accepted"
+    ? "Ambulance assigned — driver is on the way"
+    : activePatientEmergency?.driverResponse === "Pending"
+      ? "SOS sent — waiting for driver response"
+      : activePatientEmergency
+        ? "Finding an available driver"
+        : "";
+  const confirmationEmergency = sosConfirmation?.error ? null : sosConfirmation;
+  const confirmationAccepted = confirmationEmergency?.driverResponse === "Accepted";
+  const confirmationWaiting = confirmationEmergency?.driverResponse === "Waiting";
+  const confirmationPending = confirmationEmergency?.driverResponse === "Pending";
+  const confirmationSending = sosConfirmation?.sending === true;
+  const confirmationLocationError = sosConfirmation?.locationError === true;
 
   return (
     <div className="app-shell">
@@ -1046,22 +1421,14 @@ function App() {
           className={`nav-item ${activeNav === "Overview" ? "active" : ""}`}
           onClick={() => navigateTo("Overview", "overview")}
         >
-          ▦ &nbsp; Overview
+          ▦ &nbsp; {t("Overview")}
         </button>
-        {user.role === "Patient" && (
-          <button
-            className={`nav-item ${activeNav === "Emergency SOS" ? "active" : ""}`}
-            onClick={() => navigateTo("Emergency SOS", "patient-services")}
-          >
-            ⚡ &nbsp; Emergency SOS
-          </button>
-        )}
         {user.role === "Patient" && (
           <button
             className={`nav-item ${activeNav === "My Dashboard" ? "active" : ""}`}
             onClick={() => navigateTo("My Dashboard", "patient-dashboard")}
           >
-            🗂 &nbsp; My Dashboard
+            🗂 &nbsp; {t("My Dashboard")}
           </button>
         )}
         {user.role === "Patient" && (
@@ -1069,7 +1436,7 @@ function App() {
             className={`nav-item ${activeNav === "Profile" ? "active" : ""}`}
             onClick={() => navigateTo("Profile", "patient-profile")}
           >
-            👤 &nbsp; My Profile
+            👤 &nbsp; {t("My Profile")}
           </button>
         )}
         {user.role === "Patient" && (
@@ -1077,7 +1444,7 @@ function App() {
             className={`nav-item ${activeNav === "Hospitals" ? "active" : ""}`}
             onClick={() => navigateTo("Hospitals", "patient-hospitals")}
           >
-            ✚ &nbsp; Hospitals
+            ✚ &nbsp; {t("Hospitals")}
           </button>
         )}
         {["Admin", "Driver"].includes(user.role) && (
@@ -1117,7 +1484,7 @@ function App() {
           <p className="side-label">SIGNED IN AS</p>
           <strong>{user.name}</strong>
           <p className="muted">{user.role}</p>
-          <button className="logout-btn" onClick={logout}>Log out ↗</button>
+          <button className="logout-btn" onClick={logout}>{t("Log out")} ↗</button>
         </div>
       </aside>
 
@@ -1126,22 +1493,14 @@ function App() {
           className={activeNav === "Overview" ? "active" : ""}
           onClick={() => navigateTo("Overview", "overview")}
         >
-          ▦ Overview
+          ▦ {t("Overview")}
         </button>
-        {user.role === "Patient" && (
-          <button
-            className={activeNav === "Emergency SOS" ? "active" : ""}
-            onClick={() => navigateTo("Emergency SOS", "patient-services")}
-          >
-            ⚡ Emergency SOS
-          </button>
-        )}
         {user.role === "Patient" && (
           <button
             className={activeNav === "My Dashboard" ? "active" : ""}
             onClick={() => navigateTo("My Dashboard", "patient-dashboard")}
           >
-            🗂 Dashboard
+            🗂 {t("My Dashboard")}
           </button>
         )}
         {user.role === "Patient" && (
@@ -1149,7 +1508,7 @@ function App() {
             className={activeNav === "Profile" ? "active" : ""}
             onClick={() => navigateTo("Profile", "patient-profile")}
           >
-            👤 Profile
+            👤 {t("My Profile")}
           </button>
         )}
         {user.role === "Patient" && (
@@ -1157,7 +1516,7 @@ function App() {
             className={activeNav === "Hospitals" ? "active" : ""}
             onClick={() => navigateTo("Hospitals", "patient-hospitals")}
           >
-            ✚ Hospitals
+            ✚ {t("Hospitals")}
           </button>
         )}
         {["Admin", "Driver"].includes(user.role) && (
@@ -1192,14 +1551,14 @@ function App() {
             ⚡ Emergencies
           </button>
         )}
-        <button className="mobile-logout" onClick={logout}>Log out</button>
+        <button className="mobile-logout" onClick={logout}>{t("Log out")}</button>
       </nav>
 
       <main className="main-content">
         <header className="topbar">
           <div>
             <p className="eyebrow">MEDIROUTE / CONTROL CENTER</p>
-            <h2>Good day, {user.name.split(" ")[0]} 👋</h2>
+            <h2>{t("Good day")}, {user.name.split(" ")[0]} 👋</h2>
           </div>
           <div className="topbar-actions">
             {user.role === "Patient" && (
@@ -1258,14 +1617,44 @@ function App() {
           </div>
         </header>
 
+        {user.role === "Driver" && (
+          <LocationDisplay location={driverLocation} title="Your live location" />
+        )}
+
         {user.role === "Driver" && driverAlert && (
-          <section className="sos-alert" role="alert">
+          <section className="sos-alert" role="dialog" aria-modal="true" aria-labelledby="driver-sos-title">
             <div>
-              <strong>🚨 Emergency SOS{driverAlert.newCount > 1 ? ` (+${driverAlert.newCount - 1} more)` : ""}</strong>
+              <strong id="driver-sos-title">🚨 Emergency SOS{driverAlert.newCount > 1 ? ` (+${driverAlert.newCount - 1} more)` : ""}</strong>
               <p>
                 {driverAlert.patientName} · {driverAlert.emergencyType} · {driverAlert.location}
               </p>
               <small>Request {driverAlert.requestCode}</small>
+              {driverAlert.pickupCoordinates && (
+                <>
+                  <small className="pickup-coordinates">
+                    Pickup coordinates: {driverAlert.pickupCoordinates.latitude.toFixed(5)},{" "}
+                    {driverAlert.pickupCoordinates.longitude.toFixed(5)}
+                    {driverAlert.pickupCoordinates.accuracy !== null &&
+                      driverAlert.pickupCoordinates.accuracy !== undefined &&
+                      ` · Accuracy ±${Math.round(driverAlert.pickupCoordinates.accuracy)} m`}
+                  </small>
+                  {driverLocation.coordinates && (
+                    <small>
+                      Distance from your location:{" "}
+                      {calculateDistanceKm(
+                        driverLocation.coordinates,
+                        driverAlert.pickupCoordinates
+                      ).toFixed(1)} km
+                    </small>
+                  )}
+                  <iframe
+                    className="pickup-map"
+                    title={`Pickup map for ${driverAlert.patientName}`}
+                    loading="lazy"
+                    src={`https://www.openstreetmap.org/export/embed.html?bbox=${driverAlert.pickupCoordinates.longitude - 0.015}%2C${driverAlert.pickupCoordinates.latitude - 0.015}%2C${driverAlert.pickupCoordinates.longitude + 0.015}%2C${driverAlert.pickupCoordinates.latitude + 0.015}&layer=mapnik&marker=${driverAlert.pickupCoordinates.latitude}%2C${driverAlert.pickupCoordinates.longitude}`}
+                  />
+                </>
+              )}
               {driverAlert.patient && (
                 <small>
                   Patient: {driverAlert.patient.name || driverAlert.patientName}
@@ -1286,7 +1675,7 @@ function App() {
                     disabled={respondingEmergencyId === driverAlert._id}
                     onClick={() => respondToEmergency(driverAlert, "accept")}
                   >
-                    Accept
+                    ACCEPT REQUEST
                   </button>
                   <button
                     className="reject-btn"
@@ -1294,7 +1683,7 @@ function App() {
                     disabled={respondingEmergencyId === driverAlert._id}
                     onClick={() => respondToEmergency(driverAlert, "reject")}
                   >
-                    Dismiss
+                    DISMISS REQUEST
                   </button>
                 </>
               )}
@@ -1303,9 +1692,9 @@ function App() {
         )}
 
         {message && (
-          <div className="notice">
+          <div className="notice" role="status" aria-live="polite">
             {message}
-            <button onClick={() => setMessage("")}>×</button>
+            <button type="button" aria-label="Dismiss notification" onClick={() => setMessage("")}>×</button>
           </div>
         )}
 
@@ -1326,16 +1715,236 @@ function App() {
           </section>
         )}
 
-        <section className="welcome-banner" id="overview">
+        {user.role === "Patient" && sosConfirmation && (
+          <div className="sos-confirmation-overlay" role="presentation">
+            <section
+              className="sos-confirmation-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="sos-confirmation-title"
+            >
+              <button
+                type="button"
+                className="sos-confirmation-close"
+                aria-label="Close SOS confirmation"
+                onClick={() => setSOSConfirmation(null)}
+              >
+                ×
+              </button>
+
+              {sosConfirmation.error ? (
+                <>
+                  <div className="sos-confirmation-error">!</div>
+                  <h2 id="sos-confirmation-title">
+                    {confirmationLocationError
+                      ? "Location Permission Required"
+                      : "Unable to Send SOS. Please Try Again."}
+                  </h2>
+                  <p>
+                    {confirmationLocationError
+                      ? "Enable location permission in your browser, or enter a pickup address below as a fallback."
+                      : "The emergency request could not be sent. Check your connection and try again."}
+                  </p>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => setSOSConfirmation(null)}
+                  >
+                    Try Again
+                  </button>
+                </>
+              ) : confirmationSending ? (
+                <>
+                  <div className="sos-confirmation-check waiting">!</div>
+                  <h2 id="sos-confirmation-title">Emergency Request Sending...</h2>
+                  <p>Finding Available Ambulance...</p>
+                  <div className="sos-searching-status" role="status">
+                    <span className="sos-ambulance-loader" aria-hidden="true">🚑</span>
+                    <strong>Finding Available Ambulance...</strong>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className={`sos-confirmation-check ${confirmationWaiting ? "waiting" : ""}`}>
+                    {confirmationWaiting ? "!" : "✓"}
+                  </div>
+                  <h2 id="sos-confirmation-title">
+                    {confirmationWaiting
+                      ? "SOS Request Received"
+                      : "SOS Request Sent Successfully!"}
+                  </h2>
+                  <p>
+                    {confirmationWaiting
+                      ? "No ambulance available right now. Please wait while we try again."
+                      : "Your emergency request has been received."}
+                  </p>
+
+                  <div className="sos-status-tracker" aria-label="Emergency request status">
+                    <div className="sos-status-step complete">
+                      <span>✓</span>
+                      <strong>SOS Activated</strong>
+                    </div>
+                    <div className={`sos-status-step ${confirmationWaiting ? "error" : confirmationAccepted ? "complete" : "active"}`}>
+                      <span>{confirmationWaiting ? "!" : confirmationAccepted ? "✓" : "..."}</span>
+                      <strong>Searching for Available Driver</strong>
+                    </div>
+                    <div className={`sos-status-step ${confirmationAccepted ? "complete" : "pending"}`}>
+                      <span>{confirmationAccepted ? "✓" : "3"}</span>
+                      <strong>Driver Assigned</strong>
+                    </div>
+                  </div>
+
+                  {confirmationPending && (
+                    <div className="sos-searching-status" role="status">
+                      <span className="sos-ambulance-loader" aria-hidden="true">🚑</span>
+                      <strong>Finding an available driver...</strong>
+                    </div>
+                  )}
+
+                  {confirmationAccepted && confirmationEmergency.assignedDriver && (
+                    <div className="sos-assignment-card">
+                      <strong className="sos-assignment-title">AMBULANCE CONFIRMED!</strong>
+                      <p>
+                        Your emergency request has been accepted. An ambulance has been assigned to you.
+                        Your driver details are available below.
+                      </p>
+                      <div className="sos-assignment-grid">
+                        <section>
+                          <h3>Ambulance Details</h3>
+                          <span>Registration: {confirmationEmergency.ambulance?.registrationNumber || confirmationEmergency.ambulance?.code || "—"}</span>
+                          <span>Type / Model: {confirmationEmergency.ambulance?.type || confirmationEmergency.ambulance?.model || "—"}</span>
+                          <span>Identification: {confirmationEmergency.ambulance?.identificationNumber || confirmationEmergency.ambulance?.code || "—"}</span>
+                        </section>
+                        <section>
+                          <h3>Driver Details</h3>
+                          {confirmationEmergency.assignedDriver.profilePhoto && (
+                            <img
+                              className="sos-driver-photo"
+                              src={confirmationEmergency.assignedDriver.profilePhoto}
+                              alt={`${confirmationEmergency.assignedDriver.name} profile`}
+                            />
+                          )}
+                          <span>Name: {confirmationEmergency.assignedDriver.name || "—"}</span>
+                          <span>Phone: {confirmationEmergency.assignedDriver.phone || "—"}</span>
+                          <span>Driver ID: {confirmationEmergency.assignedDriver._id || "—"}</span>
+                        </section>
+                        <section>
+                          <h3>Emergency Details</h3>
+                          <span>Patient: {confirmationEmergency.patientName || "—"}</span>
+                          <span>Contact: {confirmationEmergency.patientPhone || confirmationEmergency.patient?.phone || confirmationEmergency.patient?.mobileNumber || "—"}</span>
+                          <span>Pickup: {confirmationEmergency.location || "—"}</span>
+                          <span>Request ID: {confirmationEmergency.requestId || confirmationEmergency.requestCode || "—"}</span>
+                          <span>Accepted: {confirmationEmergency.acceptedAt ? new Date(confirmationEmergency.acceptedAt).toLocaleString() : "—"}</span>
+                          <span>Status: {confirmationEmergency.requestStatus || confirmationEmergency.status || "ASSIGNED"}</span>
+                        </section>
+                      </div>
+                      {confirmationEmergency.assignedDriver.phone && (
+                        <a
+                          className="primary-btn sos-call-driver"
+                          href={`tel:${confirmationEmergency.assignedDriver.phone}`}
+                        >
+                          CALL DRIVER
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    onClick={() => setSOSConfirmation(null)}
+                  >
+                    {confirmationAccepted ? "Done" : "Close"}
+                  </button>
+                </>
+              )}
+            </section>
+          </div>
+        )}
+
+        <section className={roleViewClass("Overview", "welcome-banner")} id="overview">
           <div>
-            <p className="eyebrow light">EMERGENCY RESPONSE NETWORK</p>
-            <h1>Every second<br />matters.</h1>
-            <p>Coordinate emergency care with confidence.</p>
+            <p className="eyebrow light">{t("EMERGENCY RESPONSE NETWORK")}</p>
+            <h1>{t("Every second")}<br />{t("matters.")}</h1>
+            <p>{t("Coordinate emergency care with confidence.")}</p>
           </div>
           <div className="banner-symbol">✚</div>
         </section>
 
-        <section className="stats-grid">
+        {user.role === "Patient" && (
+          <section className={roleViewClass("Overview", "panel sos-panel")} id="patient-services">
+            <div className="section-heading">
+              <div>
+                <p className="eyebrow">{t("PATIENT SERVICES")}</p>
+                <h2>{t("Request emergency assistance")}</h2>
+              </div>
+              <span className="live-label">● {t("READY")}</span>
+            </div>
+
+            <div className="form-grid">
+              <div>
+                <label>{t("Emergency type")}</label>
+                <select value={emergencyType}
+                  onChange={e => setEmergencyType(e.target.value)}>
+                  <option>Medical Emergency</option>
+                  <option>Road Accident</option>
+                  <option>Cardiac Emergency</option>
+                  <option>Fire Injury</option>
+                  <option>Other Emergency</option>
+                </select>
+              </div>
+              <LocationDisplay location={patientLocation} title={t("Your detected location")} />
+            </div>
+
+            {(locationFallbackEnabled ||
+              ["denied", "unavailable", "unsupported"].includes(patientLocation.status)) && (
+              <div className="location-fallback">
+                <label htmlFor="pickup-address-fallback">Pickup address fallback</label>
+                <input
+                  id="pickup-address-fallback"
+                  type="text"
+                  value={manualLocation}
+                  onChange={event => setManualLocation(event.target.value)}
+                  placeholder="Enter the complete pickup address"
+                />
+                <small>
+                  Location permission was not available. Enter an address to continue without GPS coordinates.
+                </small>
+              </div>
+            )}
+
+            <div className="emergency-sos-control">
+              <div className="emergency-sos-button-shell">
+                <button
+                  className="emergency-sos-button"
+                  type="button"
+                  onClick={sendSOS}
+                  disabled={sendingSOS}
+                  aria-busy={sendingSOS}
+                  aria-label={sendingSOS ? "Sending emergency request" : "Send emergency SOS"}
+                >
+                  <span className="emergency-sos-icon" aria-hidden="true">
+                    {sendingSOS ? (
+                      <span className="emergency-sos-spinner"></span>
+                    ) : (
+                      <svg className="emergency-sos-bell" viewBox="0 0 64 64">
+                        <path d="M32 8a7 7 0 0 0-7 7v2.2C17.8 19.1 13 25.5 13 33v8.4l-5.2 7.1A3.2 3.2 0 0 0 10.4 53h43.2a3.2 3.2 0 0 0 2.6-4.5L51 41.4V33c0-7.5-4.8-13.9-12-15.8V15a7 7 0 0 0-7-7Zm0 52a9 9 0 0 0 8.7-7H23.3A9 9 0 0 0 32 60Z" />
+                      </svg>
+                    )}
+                  </span>
+                  <span className="emergency-sos-text">
+                    {sendingSOS ? "Sending SOS..." : "SOS"}
+                  </span>
+                </button>
+              </div>
+              <strong className="emergency-sos-caption">
+                {activePatientEmergency ? activeSOSStatus : t("Click in Emergency")}
+              </strong>
+            </div>
+          </section>
+        )}
+
+        <section className={roleViewClass("Overview", "stats-grid")}>
           {stats.map(([label, value, icon]) => (
             <div className="stat-card" key={label}>
               <div className="stat-icon">{icon}</div>
@@ -1346,7 +1955,7 @@ function App() {
         </section>
 
         {user.role === "Patient" && (
-          <section className="panel" id="patient-dashboard">
+          <section className={roleViewClass("My Dashboard", "panel")} id="patient-dashboard">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">PATIENT DASHBOARD</p>
@@ -1444,7 +2053,7 @@ function App() {
         )}
 
         {["Admin", "Hospital"].includes(user.role) && (
-          <section className="panel" id="registered-users">
+          <section className={roleViewClass("Users", "panel")} id="registered-users">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">DATABASE DIRECTORY</p>
@@ -1521,51 +2130,7 @@ function App() {
         )}
 
         {user.role === "Patient" && (
-          <section className="panel sos-panel" id="patient-services">
-            <div className="section-heading">
-              <div>
-                <p className="eyebrow">PATIENT SERVICES</p>
-                <h2>Request emergency assistance</h2>
-              </div>
-              <span className="live-label">● READY</span>
-            </div>
-
-            <div className="form-grid">
-              <div>
-                <label>Emergency type</label>
-                <select value={emergencyType}
-                  onChange={e => setEmergencyType(e.target.value)}>
-                  <option>Medical Emergency</option>
-                  <option>Road Accident</option>
-                  <option>Cardiac Emergency</option>
-                  <option>Fire Injury</option>
-                  <option>Other Emergency</option>
-                </select>
-              </div>
-              <div>
-                <label>Your location (demo)</label>
-                <input value={location}
-                  onChange={e => setLocation(e.target.value)}
-                  placeholder="Enter area / landmark" />
-              </div>
-            </div>
-
-            <label>Additional details</label>
-            <textarea value={details}
-              onChange={e => setDetails(e.target.value)}
-              placeholder="Describe the emergency briefly..." />
-
-            <button className="sos-btn" onClick={sendSOS} disabled={loading}>
-              {loading ? "Sending request..." : "⚡ SEND EMERGENCY SOS"}
-            </button>
-            <p className="muted small">
-              Demo only. This prototype does not contact real emergency services.
-            </p>
-          </section>
-        )}
-
-        {user.role === "Patient" && (
-          <section className="panel" id="patient-requests">
+          <section className={roleViewClass("Overview", "panel")} id="patient-requests">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">LIVE SOS UPDATES</p>
@@ -1616,7 +2181,7 @@ function App() {
         )}
 
         {user.role === "Patient" && (
-          <section className="panel" id="patient-hospitals">
+          <section className={roleViewClass("Hospitals", "panel")} id="patient-hospitals">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">HEALTHCARE NETWORK</p>
@@ -1639,7 +2204,7 @@ function App() {
         )}
 
         {(user.role === "Admin" || user.role === "Driver") && (
-          <section className="panel" id="ambulances">
+          <section className={roleViewClass("Ambulances", "panel")} id="ambulances">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">FLEET MANAGEMENT</p>
@@ -1661,16 +2226,18 @@ function App() {
                       <td><strong>{item.code || "—"}</strong></td>
                       <td>{item.driverName}</td>
                       <td>
-                        {user.role === "Admin" &&
-                          item.ambulanceId &&
-                          ["Available", "Offline"].includes(item.status) ? (
+                        {user.role === "Admin" && item.ambulanceId ? (
                             <select
                               aria-label={`${item.driverName} ambulance availability`}
                               value={item.status}
-                              disabled={updatingAvailabilityId === item.ambulanceId}
+                              disabled={
+                                updatingAvailabilityId === item.ambulanceId ||
+                                (item.hasActiveEmergency && item.status === "Busy")
+                              }
                               onChange={event => updateAmbulanceAvailability(item, event.target.value)}
                             >
                               <option value="Available">Available</option>
+                              <option value="Busy">Busy</option>
                               <option value="Offline">Offline</option>
                             </select>
                           ) : (
@@ -1698,7 +2265,7 @@ function App() {
         )}
 
         {(user.role === "Admin" || user.role === "Hospital") && (
-          <section className="panel" id="hospitals">
+          <section className={roleViewClass("Hospitals", "panel")} id="hospitals">
             <div className="section-heading">
               <div>
                 <p className="eyebrow">HEALTHCARE NETWORK</p>
@@ -1723,7 +2290,7 @@ function App() {
         )}
 
         {user.role !== "Patient" && (
-        <section className="panel" id="emergencies">
+        <section className={roleViewClass("Emergencies", "panel")} id="emergencies">
           <div className="section-heading">
             <div>
               <p className="eyebrow">NEW SOS INBOX</p>
@@ -1745,7 +2312,6 @@ function App() {
                   {user.role === "Admin" && <th>Details</th>}
                   {user.role === "Admin" && <th>Requested at</th>}
                   <th>Status</th>
-                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -1762,7 +2328,18 @@ function App() {
                       )}
                     </td>
                     <td>{item.emergencyType}</td>
-                    <td>{item.location}</td>
+                    <td>
+                      <span>{item.location}</span>
+                      {item.pickupCoordinates && (
+                        <small className="pickup-coordinates">
+                          {item.pickupCoordinates.latitude.toFixed(5)},{" "}
+                          {item.pickupCoordinates.longitude.toFixed(5)}
+                          {item.pickupCoordinates.accuracy !== null &&
+                            item.pickupCoordinates.accuracy !== undefined &&
+                            ` · ±${Math.round(item.pickupCoordinates.accuracy)} m`}
+                        </small>
+                      )}
+                    </td>
                     {user.role === "Admin" && (
                       <>
                         <td className="emergency-details">
@@ -1772,138 +2349,11 @@ function App() {
                       </>
                     )}
                     <td><span className="status pending">{item.status}</span></td>
-                    <td>
-                      {user.role === "Admin" && !["Completed", "Cancelled", "Ambulance Assigned", "En Route", "At Hospital"].includes(item.status) && (
-                        <button
-                          className="refresh-btn emergency-edit-btn"
-                          type="button"
-                          onClick={() => startEmergencyEdit(item)}
-                        >
-                          Edit / Assign
-                        </button>
-                      )}
-                      {user.role === "Driver" && item.driverResponse === "Pending" && (
-                        <div className="response-actions">
-                          <button
-                            className="accept-btn"
-                            type="button"
-                            disabled={respondingEmergencyId === item._id}
-                            onClick={() => respondToEmergency(item, "accept")}
-                          >
-                            Accept
-                          </button>
-                          <button
-                            className="reject-btn"
-                            type="button"
-                            disabled={respondingEmergencyId === item._id}
-                            onClick={() => respondToEmergency(item, "reject")}
-                          >
-                            Dismiss
-                          </button>
-                        </div>
-                      )}
-                      {(["Driver", "Admin", "Hospital"].includes(user.role) &&
-                        item.driverResponse === "Accepted") && (
-                        <select value={item.status}
-                          onChange={e => updateEmergency(item._id, e.target.value)}>
-                          <option>Ambulance Assigned</option>
-                          <option>En Route</option>
-                          <option>At Hospital</option>
-                          <option>Completed</option>
-                          <option>Cancelled</option>
-                        </select>
-                      )}
-                      {["Admin", "Hospital"].includes(user.role) &&
-                        item.driverResponse === "Pending" && "Waiting for driver acceptance"}
-                      {item.ambulance?.code || (item.driverResponse === "Pending" ? "Awaiting acceptance" : "Unassigned")}
-                      {["Admin", "Hospital"].includes(user.role) && item.assignedDriver?.name && (
-                        <small className="patient-email">Driver: {item.assignedDriver.name}</small>
-                      )}
-                    </td>
                   </tr>
-                  {user.role === "Admin" && editingEmergencyId === item._id && (
-                    <tr className="emergency-edit-row">
-                      <td colSpan="8">
-                        <div className="emergency-edit-grid">
-                          <label>
-                            Emergency type
-                            <select
-                              value={emergencyEdit.emergencyType}
-                              onChange={event => setEmergencyEdit(current => ({
-                                ...current,
-                                emergencyType: event.target.value
-                              }))}
-                            >
-                              <option>Medical Emergency</option>
-                              <option>Accident Emergency</option>
-                              <option>Cardiac Emergency</option>
-                              <option>Other Emergency</option>
-                            </select>
-                          </label>
-                          <label>
-                            Location
-                            <input
-                              value={emergencyEdit.location}
-                              onChange={event => setEmergencyEdit(current => ({
-                                ...current,
-                                location: event.target.value
-                              }))}
-                            />
-                          </label>
-                          <label>
-                            Details
-                            <input
-                              value={emergencyEdit.details}
-                              onChange={event => setEmergencyEdit(current => ({
-                                ...current,
-                                details: event.target.value
-                              }))}
-                            />
-                          </label>
-                          <label>
-                            Assign available driver
-                            <select
-                              value={emergencyEdit.assignedDriverId}
-                              onChange={event => setEmergencyEdit(current => ({
-                                ...current,
-                                assignedDriverId: event.target.value
-                              }))}
-                            >
-                              <option value="">Keep / find available driver</option>
-                              {data.ambulances
-                                .filter(driver => driver.isOnline && driver.status === "Available")
-                                .map(driver => (
-                                  <option key={driver.driverId} value={driver.driverId}>
-                                    {driver.driverName} - {driver.code || "No vehicle"}
-                                  </option>
-                                ))}
-                            </select>
-                          </label>
-                          <div className="emergency-edit-actions">
-                            <button
-                              className="accept-btn"
-                              type="button"
-                              disabled={savingEmergencyEdit || !emergencyEdit.location.trim()}
-                              onClick={() => saveEmergencyEdit(item._id)}
-                            >
-                              {savingEmergencyEdit ? "Saving..." : "Save & Assign"}
-                            </button>
-                            <button
-                              className="reject-btn"
-                              type="button"
-                              onClick={cancelEmergencyEdit}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
                   </React.Fragment>
                 ))}
                 {data.emergencies.length === 0 && (
-                  <tr><td colSpan={user.role === "Admin" ? 8 : 6}>No emergency requests yet.</td></tr>
+                  <tr><td colSpan={user.role === "Admin" ? 7 : 5}>No emergency requests yet.</td></tr>
                 )}
               </tbody>
             </table>
@@ -1912,7 +2362,7 @@ function App() {
         )}
 
         {user.role === "Patient" && (
-          <section className="panel" id="patient-profile">
+          <section className={roleViewClass("Profile", "panel")} id="patient-profile">
             {(() => {
               const requiredProfileFields = [
                 profile.firstName, profile.lastName, profile.email, profile.dateOfBirth,

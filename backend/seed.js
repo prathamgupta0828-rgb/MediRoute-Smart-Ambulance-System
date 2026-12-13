@@ -5,10 +5,26 @@ const bcrypt = require("bcryptjs");
 const User = mongoose.model("User", new mongoose.Schema({
   name: String,
   email: { type: String, unique: true },
+  phone: String,
+  firstName: String,
+  middleName: String,
+  lastName: String,
+  profilePhoto: String,
+  dateOfBirth: Date,
+  gender: String,
+  mobileNumber: String,
+  bloodGroup: String,
+  address: String,
+  city: String,
+  state: String,
+  pinCode: String,
   passwordHash: String,
   isOnline: Boolean,
-  role: String
-}));
+  lastSeenAt: Date,
+  pendingEmergency: mongoose.Schema.Types.ObjectId,
+  role: String,
+  createdAt: Date
+}, { timestamps: true }));
 
 const Ambulance = mongoose.model("Ambulance", new mongoose.Schema({
   code: String,
@@ -41,7 +57,28 @@ async function seed() {
   const demoUsers = [
     { name: "MediRoute Admin", email: "admin@mediroute.com", role: "Admin", isOnline: false },
     { name: "Demo Patient", email: "patient@mediroute.com", role: "Patient", isOnline: false },
-    { name: "Aarav Sharma", email: "driver@mediroute.com", role: "Driver", isOnline: false },
+    {
+      name: "Aarav Sharma",
+      email: "driver@mediroute.com",
+      phone: "9876543210",
+      firstName: "Aarav",
+      middleName: "",
+      lastName: "Sharma",
+      profilePhoto: "",
+      dateOfBirth: new Date("1992-05-15"),
+      gender: "Male",
+      mobileNumber: "9876543210",
+      bloodGroup: "O+",
+      address: "Central Zone, Pune",
+      city: "Pune",
+      state: "Maharashtra",
+      pinCode: "411001",
+      role: "Driver",
+      isOnline: false,
+      lastSeenAt: null,
+      pendingEmergency: null,
+      createdAt: new Date("2026-12-01T00:00:00Z")
+    },
     { name: "City Care Hospital", email: "hospital@mediroute.com", role: "Hospital", isOnline: false }
   ];
 
