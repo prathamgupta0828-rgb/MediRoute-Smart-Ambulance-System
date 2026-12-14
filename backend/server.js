@@ -1840,7 +1840,7 @@ mongoose.connect(process.env.MONGODB_URI)
       });
     });
 
-    server.listen(PORT, () => {
+    server.listen(PORT, "0.0.0.0", () => {
       console.log(`MediRoute running at http://localhost:${PORT}`);
     });
   })
