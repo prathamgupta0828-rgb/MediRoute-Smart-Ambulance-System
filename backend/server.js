@@ -1766,18 +1766,12 @@ app.patch(
   }
 );
 
-const frontendBuildPath = path.resolve(__dirname, "..", "dist");
-app.use(express.static(frontendBuildPath));
-app.use((req, res, next) => {
-  if (req.method !== "GET" || req.path.startsWith("/api/")) {
-    return next();
-  }
-
-  res.sendFile(path.join(frontendBuildPath, "index.html"), error => {
-    if (error) next(error);
+app.get("/", (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "MediRoute Backend is Running!"
   });
 });
-
 // SERVER START
 
 const PORT = process.env.PORT || 5000;
