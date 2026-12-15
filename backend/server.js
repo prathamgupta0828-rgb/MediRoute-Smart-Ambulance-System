@@ -19,11 +19,14 @@ function sendRealtimeEvent(userId, eventName, payload) {
   realtimeServer.to(`user:${userId.toString()}`).emit(eventName, payload);
 }
 
+
 const allowedOrigins = new Set([
-  process.env.CLIENT_URL,
-  "http://localhost:5173",
-  "http://127.0.0.1:5173"
+    process.env.CLIENT_URL,
+    "https://medi-route-smart-ambulance-system.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173"
 ].filter(Boolean));
+
 const localDevelopmentOrigin = /^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}):5173$/;
 
 function corsOrigin(origin, callback) {
