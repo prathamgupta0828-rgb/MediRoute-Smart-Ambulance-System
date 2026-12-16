@@ -1291,11 +1291,6 @@ function App() {
                   placeholder="name@mediroute.com"
                   required
                 />
-                {authMode === "login" && (
-                  <p className="muted small demo-login-hint">
-                    Demo login ID: <strong>{DEMO_USERS.find(item => item.label === selectedRole).email}</strong>
-                  </p>
-                )}
                 <label htmlFor="login-password">Password</label>
                 <div className="password-field">
                   <input

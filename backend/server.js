@@ -27,8 +27,8 @@ const allowedOrigins = new Set([
     "http://127.0.0.1:5173"
 ].filter(Boolean));
 
-const localDevelopmentOrigin = /^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}):5173$/;
-
+const localDevelopmentOrigin =
+  /^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}):\d+$/;
 function corsOrigin(origin, callback) {
   if (!origin || allowedOrigins.has(origin) || localDevelopmentOrigin.test(origin)) {
     callback(null, true);

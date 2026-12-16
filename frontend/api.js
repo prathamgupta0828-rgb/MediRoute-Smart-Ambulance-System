@@ -1,5 +1,7 @@
-const API_URL = import.meta.env.VITE_API_URL ||
-  "/api";
+const configuredApiUrl = import.meta.env.VITE_API_URL?.replace(/\/+$/, "");
+const API_URL = configuredApiUrl
+  ? (/\/api$/i.test(configuredApiUrl) ? configuredApiUrl : `${configuredApiUrl}/api`)
+  : "/api";
 
 export async function apiRequest(path, options = {}) {
   const token = localStorage.getItem("mediroute_token");
@@ -17,7 +19,12 @@ export async function apiRequest(path, options = {}) {
         : {})
     });
   } catch (error) {
-    throw new Error("Cannot reach the MediRoute server. Please check that the backend is running.");
+    const details = error instanceof Error && error.message
+      ? ` (${error.message})`
+      : "";
+    throw new Error(
+      `Cannot reach the MediRoute API at ${API_URL}. Check the backend, API URL, and CORS configuration.${details}`
+    );
   }
 
   const contentType = response.headers.get("content-type") || "";
