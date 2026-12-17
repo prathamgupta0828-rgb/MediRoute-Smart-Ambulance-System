@@ -33,19 +33,6 @@ function formatSOSCoordinates(coordinates) {
   return `Latitude ${coordinates.latitude.toFixed(5)}, Longitude ${coordinates.longitude.toFixed(5)}`;
 }
 
-function calculateDistanceKm(from, to) {
-  const earthRadiusKm = 6371;
-  const radians = degrees => degrees * Math.PI / 180;
-  const latitudeDifference = radians(to.latitude - from.latitude);
-  const longitudeDifference = radians(to.longitude - from.longitude);
-  const a =
-    Math.sin(latitudeDifference / 2) ** 2 +
-    Math.cos(radians(from.latitude)) *
-      Math.cos(radians(to.latitude)) *
-      Math.sin(longitudeDifference / 2) ** 2;
-  return earthRadiusKm * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
 function readStoredUser() {
   try {
     const storedUser = JSON.parse(localStorage.getItem("mediroute_user") || "null");
@@ -782,7 +769,7 @@ function App() {
     socket.on("sos:new-request", ({ emergency }) => {
       if (!emergency || user.role !== "Driver") return;
       setDriverAlert({ ...emergency, newCount: 1 });
-      setMessage(`New emergency SOS: ${emergency.patientName} — ${emergency.location}`);
+      setMessage(`New emergency SOS: ${emergency.patientName} — ${emergency.emergencyType}`);
       if (driverSoundEnabledRef.current) startDriverAlarm();
     });
 
@@ -901,12 +888,12 @@ function App() {
 
         if (newOffers.length > 0) {
           const newestSOS = newOffers[0];
-          setMessage(`New emergency SOS: ${newestSOS.patientName} — ${newestSOS.location}`);
+          setMessage(`New emergency SOS: ${newestSOS.patientName} — ${newestSOS.emergencyType}`);
 
           if (driverSoundEnabledRef.current) startDriverAlarm();
           if ("Notification" in window && window.Notification.permission === "granted") {
             new window.Notification("MediRoute: Emergency SOS", {
-              body: `${newestSOS.patientName} · ${newestSOS.emergencyType} · ${newestSOS.location}. Accept or reject this request.`,
+              body: `${newestSOS.patientName} · ${newestSOS.emergencyType}. Accept or reject this request.`,
               tag: newestSOS._id,
               requireInteraction: true
             });
@@ -1621,35 +1608,9 @@ function App() {
             <div>
               <strong id="driver-sos-title">🚨 Emergency SOS{driverAlert.newCount > 1 ? ` (+${driverAlert.newCount - 1} more)` : ""}</strong>
               <p>
-                {driverAlert.patientName} · {driverAlert.emergencyType} · {driverAlert.location}
+                {driverAlert.patientName} · {driverAlert.emergencyType}
               </p>
               <small>Request {driverAlert.requestCode}</small>
-              {driverAlert.pickupCoordinates && (
-                <>
-                  <small className="pickup-coordinates">
-                    Pickup coordinates: {driverAlert.pickupCoordinates.latitude.toFixed(5)},{" "}
-                    {driverAlert.pickupCoordinates.longitude.toFixed(5)}
-                    {driverAlert.pickupCoordinates.accuracy !== null &&
-                      driverAlert.pickupCoordinates.accuracy !== undefined &&
-                      ` · Accuracy ±${Math.round(driverAlert.pickupCoordinates.accuracy)} m`}
-                  </small>
-                  {driverLocation.coordinates && (
-                    <small>
-                      Distance from your location:{" "}
-                      {calculateDistanceKm(
-                        driverLocation.coordinates,
-                        driverAlert.pickupCoordinates
-                      ).toFixed(1)} km
-                    </small>
-                  )}
-                  <iframe
-                    className="pickup-map"
-                    title={`Pickup map for ${driverAlert.patientName}`}
-                    loading="lazy"
-                    src={`https://www.openstreetmap.org/export/embed.html?bbox=${driverAlert.pickupCoordinates.longitude - 0.015}%2C${driverAlert.pickupCoordinates.latitude - 0.015}%2C${driverAlert.pickupCoordinates.longitude + 0.015}%2C${driverAlert.pickupCoordinates.latitude + 0.015}&layer=mapnik&marker=${driverAlert.pickupCoordinates.latitude}%2C${driverAlert.pickupCoordinates.longitude}`}
-                  />
-                </>
-              )}
               {driverAlert.patient && (
                 <small>
                   Patient: {driverAlert.patient.name || driverAlert.patientName}

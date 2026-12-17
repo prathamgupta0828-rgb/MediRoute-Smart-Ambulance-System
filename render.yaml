@@ -13,5 +13,7 @@ services:
         value: production
       - key: MONGODB_URI
         sync: false
+      - key: DB_NAME
+        value: mediroute
       - key: JWT_SECRET
         generateValue: true

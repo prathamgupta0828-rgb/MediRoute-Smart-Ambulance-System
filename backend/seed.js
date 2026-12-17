@@ -35,6 +35,14 @@ const Ambulance = mongoose.model("Ambulance", new mongoose.Schema({
 const Hospital = mongoose.model("Hospital", new mongoose.Schema({
   name: String,
   address: String,
+  doctors: [{
+    name: { type: String, required: true, trim: true },
+    specialty: { type: String, required: true, trim: true },
+    isAvailable: { type: Boolean, default: true },
+    days: { type: [String], default: [] },
+    startTime: { type: String, required: true },
+    endTime: { type: String, required: true }
+  }],
   resources: {
     generalBeds: Number,
     icuBeds: Number,
@@ -50,7 +58,9 @@ async function seed() {
     throw new Error("Set DEMO_ACCOUNT_PASSWORD to a value of at least 8 characters in backend/.env.");
   }
 
-  await mongoose.connect(process.env.MONGODB_URI);
+  await mongoose.connect(process.env.MONGODB_URI, {
+    dbName: process.env.DB_NAME || "mediroute"
+  });
 
   const passwordHash = await bcrypt.hash(demoPassword, 12);
 
@@ -85,7 +95,9 @@ async function seed() {
   await User.bulkWrite(demoUsers.map(user => ({
     updateOne: {
       filter: { email: user.email },
-      update: { $set: { ...user, passwordHash } },
+      update: {
+        $setOnInsert: { ...user, passwordHash }
+      },
       upsert: true
     }
   })));
@@ -108,6 +120,24 @@ async function seed() {
     {
       name: "City Care Hospital",
       address: "Central Zone (Demo)",
+      doctors: [
+        {
+          name: "Jeni kansara",
+          specialty: "MBBS",
+          isAvailable: true,
+          days: ["Mon", "Tue", "Wed", "Thu", "Fri"],
+          startTime: "09:00",
+          endTime: "14:00"
+        },
+        {
+          name: "Kaif Khan",
+          specialty: "Psycologist",
+          isAvailable: true,
+          days: ["Sat", "Sun"],
+          startTime: "09:00",
+          endTime: "17:00"
+        }
+      ],
       resources: { generalBeds: 24, icuBeds: 6, ventilators: 3, bloodUnits: 12 }
     },
     {

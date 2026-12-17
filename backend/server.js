@@ -1775,10 +1775,11 @@ app.get("/", (req, res) => {
 // SERVER START
 
 const PORT = process.env.PORT || 5000;
+const DB_NAME = process.env.DB_NAME || "mediroute";
 
-mongoose.connect(process.env.MONGODB_URI)
+mongoose.connect(process.env.MONGODB_URI, { dbName: DB_NAME })
   .then(() => {
-    console.log("MongoDB Connected Successfully");
+    console.log(`MongoDB Connected Successfully (${mongoose.connection.name})`);
 
     setInterval(() => {
       expireStaleDrivers().catch(error => {
